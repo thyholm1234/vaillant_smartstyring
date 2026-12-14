@@ -1,0 +1,347 @@
+"""Ren logik for Vaillant smartstyring (ingen Home Assistant-afhængigheder).
+
+Portet 1:1 fra de tidligere template-hjælpere (VP prisniveau, VP beskyttelse,
+VP tilstand ønsket, VP styringstilstand, VP mål *, VP vand plan m.fl.).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from math import ceil
+
+LEVELS = ("billig", "forvarm", "normal", "dyr")
+
+
+@dataclass(frozen=True)
+class Slot:
+    start: datetime
+    end: datetime
+    price: float
+
+
+# --------------------------------------------------------------------------
+# Prisniveauer
+# --------------------------------------------------------------------------
+def _window(slots: list[Slot], now: datetime) -> tuple[list[Slot], int]:
+    """Slots med start inden for ±12 t og indeks for det aktuelle."""
+    w, cur = [], -1
+    for s in sorted(slots, key=lambda x: x.start):
+        if now - timedelta(hours=12) < s.start < now + timedelta(hours=12):
+            if s.start <= now < s.end:
+                cur = len(w)
+            w.append(s)
+    return w, cur
+
+
+def _classify(prices: list[float], p: dict) -> list[str]:
+    n = len(prices)
+    out = []
+    for x in prices:
+        rank = sum(1 for y in prices if y < x) / n * 100
+        if x <= p["pris_altid_billig"] or rank < p["billigste_andel"]:
+            out.append("billig")
+        elif x >= p["pris_altid_dyr"] or rank >= 100 - p["dyreste_andel"]:
+            out.append("dyr")
+        else:
+            out.append("normal")
+    return out
+
+
+def _min_slots(p: dict) -> int:
+    return int(ceil(p["min_varighed"] / 15))
+
+
+def price_level(slots: list[Slot], now: datetime, p: dict) -> str:
+    w, cur = _window(slots, now)
+    if not w or cur < 0:
+        return "normal"
+    lv = _classify([s.price for s in w], p)
+    c = lv[cur]
+    a = b = cur
+    for i in range(cur - 1, -1, -1):
+        if lv[i] == c and a == i + 1:
+            a = i
+    for i in range(cur + 1, len(w)):
+        if lv[i] == c and b == i - 1:
+            b = i
+    return c if (b - a + 1) >= _min_slots(p) else "normal"
+
+
+def price_rank(slots: list[Slot], now: datetime, current: float | None) -> float | None:
+    w, _ = _window(slots, now)
+    if not w or current is None or current < 0:
+        return None
+    return round(sum(1 for s in w if s.price < current) / len(w) * 100)
+
+
+def next_expensive(slots: list[Slot], now: datetime, p: dict) -> tuple[datetime, float] | None:
+    """Start og snitpris for næste sammenhængende dyre periode (mindst min. varighed)."""
+    w, cur = _window(slots, now)
+    if cur < 0:
+        return None
+    lv = _classify([s.price for s in w], p)
+    n = len(w)
+    for i in range(cur + 1, n):
+        if lv[i] == "dyr" and lv[i - 1] != "dyr":
+            j = i
+            while j + 1 < n and lv[j + 1] == "dyr":
+                j += 1
+            if j - i + 1 >= _min_slots(p):
+                run = [s.price for s in w[i : j + 1]]
+                return w[i].start, sum(run) / len(run)
+    return None
+
+
+def cheapest_block(slots: list[Slot], now: datetime, hours: float) -> datetime | None:
+    k = int(hours * 4)
+    f = [s for s in sorted(slots, key=lambda x: x.start)
+         if s.end > now and s.start < now + timedelta(hours=24)]
+    best, bi = 999.0, -1
+    for i in range(0, len(f) - k + 1):
+        a = sum(s.price for s in f[i : i + k]) / k
+        if a < best:
+            best, bi = a, i
+    return f[bi].start if bi >= 0 else None
+
+
+# --------------------------------------------------------------------------
+# Beskyttelse og tilstand
+# --------------------------------------------------------------------------
+def protection(prev: str, *, ebus_ok: bool, price_ok: bool, energyintegral: float,
+               outside: float | None, status: str, power: float, p: dict) -> str:
+    ei_lim = p["bagud_graense"]
+    bagud = energyintegral < (ei_lim / 2 if prev == "bagud" else ei_lim)
+    ude_lim = p["boost_min_udetemp"]
+    kulde = outside is not None and outside < (ude_lim + 1 if prev == "kulde" else ude_lim)
+    el_lim = p["boost_max_el"]
+    hoej = status.startswith("heat_") and power > (el_lim - 0.3 if prev == "hoej_last" else el_lim)
+    if not ebus_ok or not price_ok:
+        return "failsafe"
+    if bagud:
+        return "bagud"
+    if kulde:
+        return "kulde"
+    if hoej:
+        return "hoej_last"
+    return "ok"
+
+
+def wanted_state(*, level: str, prot: str, ude: bool, smart: bool, paused: bool,
+                 outside: float | None, forecast_min: float | None,
+                 next_dear: datetime | None, forvarm_ratio: float, now: datetime,
+                 p: dict, price_forvarm: bool, weather_forvarm: bool) -> str:
+    if ude:
+        return "ude"
+    if not smart:
+        return "fra"
+    if paused:
+        return "pause"
+    if prot == "failsafe":
+        return "failsafe"
+    m = "normal"
+    if level == "normal" and price_forvarm and next_dear is not None \
+            and next_dear > now and next_dear - now <= timedelta(hours=p["forvarm_timer_for_dyr_periode"]) \
+            and forvarm_ratio >= p["forvarm_min_prisforhold"]:
+        m = "forvarm"
+    elif level == "normal" and weather_forvarm and outside is not None and forecast_min is not None \
+            and (outside - forecast_min) >= p["vejr_fald"]:
+        m = "forvarm"
+    elif level in ("billig", "normal", "dyr"):
+        m = level
+    if m in ("billig", "forvarm") and prot != "ok":
+        return "normal"
+    if m == "dyr" and prot == "bagud":
+        return "normal"
+    return m
+
+
+def effective_state(wanted: str, prev: str | None, age_s: float, hold_s: float, prot: str) -> str:
+    beskyt = wanted == "normal" and prot != "ok"
+    if wanted in ("unknown", "unavailable"):
+        return "normal"
+    if (wanted in LEVELS and prev in LEVELS and wanted != prev and not beskyt and age_s < hold_s):
+        return prev
+    return wanted
+
+
+# --------------------------------------------------------------------------
+# Måltemperaturer
+# --------------------------------------------------------------------------
+def _half(x: float) -> float:
+    return round(x * 2) / 2
+
+
+def room_target(state: str, base: float, room: float | None, p: dict) -> float:
+    if state == "ude":
+        t = max(base - p["ude_saenkning"], p["ude_min_rumtemp"])
+    elif state == "billig" and (room is None or room < p["max_rumtemp"]):
+        t = base + p["rum_billig_tillaeg"]
+    elif state == "forvarm" and (room is None or room < p["max_rumtemp"]):
+        t = base + p["forvarm_rumtillaeg"]
+    elif state == "dyr" and (room is None or room > p["min_rumtemp"]):
+        t = base - p["rum_dyr_fradrag"]
+    else:
+        t = base
+    return _half(t)
+
+
+def water_target(state: str, plan_on: bool, locked_until: datetime | None,
+                 locked_target: float, now: datetime, p: dict) -> int:
+    b = p["varmt_vand_basis"]
+    plan = plan_on and state in LEVELS
+    if state == "ude":
+        t = b - p["ude_vand_saenkning"]
+    elif plan:
+        t = locked_target if (locked_until and locked_until > now) else p["vand_hold_temp"]
+    elif state in ("billig", "forvarm"):
+        t = b + p["vand_billig_tillaeg"]
+    elif state == "dyr":
+        t = b - p["vand_dyr_fradrag"]
+    else:
+        t = b
+    return int(ceil(min(max(t, 35), 65)))
+
+
+def reason(state: str, wanted: str, prot: str, *, pause_until, energyintegral, outside,
+           power, room, left_min: int, p: dict) -> str:
+    txt = {
+        "fra": "Smart prisstyring er slukket – basisværdier bruges",
+        "pause": f"Pauset til {pause_until}",
+        "ude": "Ude/ferie – sænket temperatur",
+        "billig": "Billig strøm – lagrer varme",
+        "dyr": "Dyr strøm – sparer",
+        "forvarm": "Forvarmer før dyr periode eller kulde",
+        "normal": "Normal pris – basisværdier",
+        "failsafe": "Fejlsikring – mangler eBUS- eller prisdata, basisværdier bruges",
+    }
+    btxt = {
+        "bagud": f"varmepumpen er bagud ({energyintegral:g} °min) – ingen sænkning eller ekstra varme",
+        "kulde": f"for koldt til ekstra varme ({(outside or 0):.1f} °C)",
+        "hoej_last": f"kompressoren kører hårdt ({power:g} kW) – ingen ekstra varme",
+    }
+    out = txt.get(state, state)
+    if state in LEVELS and prot in btxt:
+        out += " · " + btxt[prot]
+    if wanted != state and wanted in LEVELS:
+        out += f" · skifter til {wanted} om {max(left_min, 1)} min (minimumstid)"
+    if state == "dyr" and room is not None and room <= p["min_rumtemp"]:
+        out += " (rum under min – rum sænkes ikke)"
+    if state in ("billig", "forvarm") and room is not None and room >= p["max_rumtemp"]:
+        out += " (rum over max – rum hæves ikke)"
+    return out
+
+
+# --------------------------------------------------------------------------
+# Varmt vand – plan efter frister
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class WaterBlock:
+    deadline: int
+    start: int
+    end: int
+    target: float
+    cost: float
+    status: str  # plan | ok | nu
+
+    def encode(self) -> str:
+        return f"{self.deadline}|{self.start}|{self.end}|{self.target:g}|{self.cost:g}|{self.status}"
+
+
+def water_plan(slots: list[Slot], now: datetime, storage_temp: float,
+               deadlines: list[tuple[int, int, float]], p: dict) -> list[WaterBlock]:
+    """deadlines: [(time h, min, krævet temp)]. Billigste opvarmningsblok før hver frist."""
+    nowts = now.timestamp()
+    seen, q = set(), []
+    for s in sorted(slots, key=lambda x: x.start):
+        t0 = s.start.timestamp()
+        if t0 not in seen and s.end.timestamp() > nowts:
+            seen.add(t0)
+            q.append((t0, s.price))
+    loss, rate, kwhk = p["vand_afkoling"], p["vand_opvarmning"], p["vand_kwh_pr_k"]
+    W, Tmax = p["vand_soegevindue"] * 3600, p["vand_max_temp"]
+    dl = []
+    for hh, mm, tk in deadlines:
+        for off in (0, 1, 2):
+            D = (now.replace(hour=hh, minute=mm, second=0, microsecond=0) + timedelta(days=off)).timestamp()
+            if nowts < D <= nowts + 30 * 3600:
+                dl.append((D, tk))
+    tc, Tc, out = nowts, storage_temp, []
+    for D, Treq in sorted(dl):
+        Tpred = Tc - loss * (D - tc) / 3600
+        if Tpred >= Treq:
+            out.append(WaterBlock(int(D), 0, 0, Treq, 0, "ok"))
+            continue
+        best = None  # (cost, i, n, Tset, avg, Ts)
+        for i, (qt, _) in enumerate(q):
+            s0 = max(qt, nowts)
+            if s0 >= D - W and s0 >= tc - 60:
+                Ts = Tc - loss * (s0 - tc) / 3600
+                need = Treq + loss * (D - s0) / 3600 - Ts
+                n = max(int(ceil(need / rate * 4)), 1)
+                e = qt + n * 900
+                Tset = Treq + loss * (D - e) / 3600
+                if e <= D and i + n <= len(q) and Tset <= Tmax:
+                    a = sum(pr for _, pr in q[i : i + n]) / n
+                    c = a * (Tset - Ts) * (1 + 0.02 * (Tset - 45))
+                    if best is None or c < best[0]:
+                        best = (c, i, n, Tset, a, Ts)
+        if best:
+            _, i, n, Tset, a, Ts = best
+            s0 = max(q[i][0], nowts)
+            e = q[i][0] + n * 900
+            T = max(int(ceil(Tset)), int(ceil(Treq)))
+            out.append(WaterBlock(int(D), int(s0), int(e), T, round(a * (T - Ts) * kwhk, 2), "plan"))
+            tc, Tc = e, T
+        else:
+            T = min(int(ceil(Treq + 1)), int(Tmax))
+            e = nowts + max((T - Tpred) / rate, 0.25) * 3600
+            out.append(WaterBlock(int(D), int(nowts), int(e), T, 0, "nu"))
+            tc, Tc = e, T
+    return out
+
+
+def active_water_block(plan: list[WaterBlock], now: datetime) -> WaterBlock | None:
+    ts = now.timestamp()
+    for b in plan:
+        if b.status in ("plan", "nu") and b.start <= ts < b.start + 900:
+            return b
+    return None
+
+
+# --------------------------------------------------------------------------
+# Legionella
+# --------------------------------------------------------------------------
+def legionella_plan(known: list[Slot], tomorrow: list[Slot], forecast: list[Slot], tomorrow_ok: bool,
+                    now: datetime, last: datetime | None, p: dict, enabled: bool = True) -> datetime | None:
+    """Billigste blok i vinduet [sidst+(interval-vindue), sidst+(interval+vindue)] dage.
+
+    Kendte priser bruges direkte, prognoser med 5 % tillæg. Er vinduet udløbet, returneres nu.
+    """
+    if not enabled or last is None:
+        return None
+    nowts = now.timestamp()
+    lts = last.timestamp()
+    n = max(int(ceil(p["legionella_blok_timer"] * 4)), 1)
+    aab = lts + (p["legionella_interval"] - p["legionella_vindue"]) * 86400
+    senest = lts + (p["legionella_interval"] + p["legionella_vindue"]) * 86400 - n * 900
+    if nowts < aab:
+        return None
+    q: dict[float, float] = {}
+    for src, prog in ((known, False), (tomorrow, not tomorrow_ok), (forecast, True)):
+        for s in src:
+            t0 = s.start.timestamp()
+            for k in range(4 if prog else 1):
+                t = t0 + k * 900
+                if t not in q and t + 900 > nowts:
+                    q[t] = s.price * (1.05 if prog else 1)
+    ts = sorted(q)
+    best = None
+    for i in range(len(ts) - n + 1):
+        s0 = max(ts[i], nowts)
+        if aab <= s0 <= senest and ts[i + n - 1] == ts[i] + (n - 1) * 900:
+            a = sum(q[t] for t in ts[i:i + n]) / n
+            if best is None or a < best[0]:
+                best = (a, s0)
+    if best:
+        return datetime.fromtimestamp(best[1], now.tzinfo)
+    return now if nowts > senest else None

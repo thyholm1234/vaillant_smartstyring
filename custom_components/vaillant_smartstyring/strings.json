@@ -1,0 +1,50 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Vaillant smartstyring",
+        "description": "Kræver ebusd med MQTT-opdagelse og en elpris-sensor med 'prices'-attribut (fx Strømligning).",
+        "data": {
+          "mqtt_prefix": "ebusd MQTT-topic",
+          "circuit": "VRC700-kreds",
+          "entity_prefix": "Entitetspræfiks for ebusd-sensorer",
+          "price_entity": "Elpris-sensor (nu)",
+          "tomorrow_entity": "Elpris i morgen",
+          "weather_entity": "Vejr-entitet til forvarmning (valgfri)",
+          "forecast_entity": "Elpris-prognose (valgfri, til legionella)",
+          "radiator_switch": "Kontakt til radiatorpumpe (valgfri)",
+          "radiator_power": "Effektmåler på radiatorpumpe (valgfri)",
+          "install_date": "Installationsdato ÅÅÅÅ-MM-DD (valgfri, til SCOP)",
+          "poll_ebusd": "Lad integrationen bede ebusd læse værdier"
+        }
+      }
+    },
+    "error": {
+      "price_missing": "Elpris-sensoren findes ikke",
+      "ebusd_missing": "Kunne ikke finde ebusd (binary_sensor.<præfiks>_global_signal)"
+    },
+    "abort": {
+      "already_configured": "Allerede sat op"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Vaillant smartstyring",
+        "data": {
+          "mqtt_prefix": "ebusd MQTT-topic",
+          "circuit": "VRC700-kreds",
+          "entity_prefix": "Entitetspræfiks for ebusd-sensorer",
+          "price_entity": "Elpris-sensor (nu)",
+          "tomorrow_entity": "Elpris i morgen",
+          "weather_entity": "Vejr-entitet til forvarmning (valgfri)",
+          "forecast_entity": "Elpris-prognose (valgfri, til legionella)",
+          "radiator_switch": "Kontakt til radiatorpumpe (valgfri)",
+          "radiator_power": "Effektmåler på radiatorpumpe (valgfri)",
+          "install_date": "Installationsdato ÅÅÅÅ-MM-DD (valgfri, til SCOP)",
+          "poll_ebusd": "Lad integrationen bede ebusd læse værdier"
+        }
+      }
+    }
+  }
+}

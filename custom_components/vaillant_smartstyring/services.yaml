@@ -1,0 +1,44 @@
+pause:
+  name: Pause prisstyring
+  fields:
+    hours:
+      name: Timer
+      default: 3
+      selector: {number: {min: 0.25, max: 72, step: 0.25, unit_of_measurement: h}}
+resume:
+  name: Genoptag prisstyring
+quick_veto:
+  name: Quick veto (rum)
+  fields:
+    temperature:
+      name: Temperatur
+      selector: {number: {min: 5, max: 30, step: 0.5, unit_of_measurement: °C}}
+stop_special_modes:
+  name: Stop særfunktioner
+hot_water_now:
+  name: Varmt vand – oplad nu
+poll_all:
+  name: Hent alle værdier nu
+parameter_load:
+  name: Indlæs valgt parameter
+parameter_write:
+  name: Skriv valgt parameter til VRC700
+schedule_load:
+  name: Indlæs tidsplan (valgt program og dag)
+schedule_save:
+  name: Gem tidsplan til VRC700
+week_load:
+  name: Indlæs uge-tidsplan
+week_save:
+  name: Gem uge-tidsplan til VRC700
+week_copy:
+  name: Kopiér mandag i uge-tidsplan
+  fields:
+    to:
+      name: Til
+      default: hverdage
+      selector: {select: {options: [hverdage, alle]}}
+reload_schedules:
+  name: Genindlæs alle tidsplaner
+scop_reset:
+  name: Nulstil målt SCOP

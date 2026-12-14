@@ -1,0 +1,99 @@
+import importlib.util, sys, unittest
+from datetime import datetime, timedelta, timezone
+spec = importlib.util.spec_from_file_location("logic", "custom_components/vaillant_smartstyring/logic.py")
+L = importlib.util.module_from_spec(spec); sys.modules["logic"] = L; spec.loader.exec_module(L)
+
+P = dict(pris_altid_billig=-1, pris_altid_dyr=10, billigste_andel=25, dyreste_andel=25, min_varighed=30,
+         bagud_graense=-300, boost_min_udetemp=-3, boost_max_el=3.5, forvarm_timer_for_dyr_periode=2,
+         forvarm_min_prisforhold=1.25, vejr_fald=5, ude_saenkning=3, ude_min_rumtemp=15, max_rumtemp=24,
+         min_rumtemp=19, rum_billig_tillaeg=1, rum_dyr_fradrag=1, forvarm_rumtillaeg=1, varmt_vand_basis=50,
+         ude_vand_saenkning=10, vand_hold_temp=38, vand_billig_tillaeg=5, vand_dyr_fradrag=5,
+         vand_afkoling=0.4, vand_opvarmning=8.5, vand_kwh_pr_k=0.65, vand_soegevindue=10, vand_max_temp=55)
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+def day(prices_by_hour):
+    """4 kvarter pr. time fra NOW-12h."""
+    s = []; t0 = NOW - timedelta(hours=12)
+    for h, pr in enumerate(prices_by_hour):
+        for q in range(4):
+            a = t0 + timedelta(hours=h, minutes=15 * q)
+            s.append(L.Slot(a, a + timedelta(minutes=15), pr))
+    return s
+
+class T(unittest.TestCase):
+    def test_levels(self):
+        # NOW (idx 48) ligger i en billig blok på 6 t
+        s = day([1.0 + 0.01 * h for h in range(12)] + [0.2] * 6 + [1.5 + 0.01 * h for h in range(6)])
+        self.assertEqual(L.price_level(s, NOW, P), "billig")
+        # normal nu, dyr blok om 2 t
+        s2 = day([1.0 + 0.01 * h for h in range(12)] + [1.2, 1.21] + [5.0 + 0.01 * h for h in range(4)] + [1.3] * 6)
+        s2 = [L.Slot(x.start, x.end, x.price + 0.0001 * i) for i, x in enumerate(s2)]
+        self.assertEqual(L.price_level(s2, NOW, P), "normal")
+        nd = L.next_expensive(s2, NOW, P)
+        self.assertEqual(nd[0], NOW + timedelta(hours=2)); self.assertGreater(nd[1], 5.0)
+
+    def test_short_run_is_normal(self):
+        s = [L.Slot(x.start, x.end, 1.0 + 0.001 * i) for i, x in enumerate(day([1.0] * 24))]
+        s[48] = L.Slot(s[48].start, s[48].end, 0.1)     # ét kvarter billigt < 30 min
+        self.assertEqual(L.price_level(s, NOW, P), "normal")
+
+    def test_protection_hysteresis(self):
+        kw = dict(ebus_ok=True, price_ok=True, energyintegral=0, outside=5, status="heat_x", power=1, p=P)
+        self.assertEqual(L.protection("ok", **kw), "ok")
+        self.assertEqual(L.protection("ok", **{**kw, "outside": -4}), "kulde")
+        self.assertEqual(L.protection("kulde", **{**kw, "outside": -2.5}), "kulde")   # hysterese
+        self.assertEqual(L.protection("kulde", **{**kw, "outside": -1}), "ok")
+        self.assertEqual(L.protection("ok", **{**kw, "energyintegral": -400}), "bagud")
+        self.assertEqual(L.protection("ok", **{**kw, "ebus_ok": False}), "failsafe")
+        self.assertEqual(L.protection("ok", **{**kw, "power": 4}), "hoej_last")
+
+    def test_wanted_and_hold(self):
+        base = dict(level="billig", prot="ok", ude=False, smart=True, paused=False, outside=5, forecast_min=None,
+                    next_dear=None, forvarm_ratio=0, now=NOW, p=P, price_forvarm=False, weather_forvarm=False)
+        self.assertEqual(L.wanted_state(**base), "billig")
+        self.assertEqual(L.wanted_state(**{**base, "smart": False}), "fra")
+        self.assertEqual(L.wanted_state(**{**base, "paused": True}), "pause")
+        self.assertEqual(L.wanted_state(**{**base, "prot": "kulde"}), "normal")      # ingen billig-boost i kulde
+        self.assertEqual(L.wanted_state(**{**base, "level": "dyr", "prot": "bagud"}), "normal")
+        self.assertEqual(L.wanted_state(**{**base, "level": "normal", "weather_forvarm": True, "forecast_min": -3}), "forvarm")
+        self.assertEqual(L.wanted_state(**{**base, "level": "normal", "price_forvarm": True,
+                                           "next_dear": NOW + timedelta(hours=1), "forvarm_ratio": 1.5}), "forvarm")
+        self.assertEqual(L.effective_state("dyr", "billig", 600, 3600, "ok"), "billig")   # minimumstid
+        self.assertEqual(L.effective_state("dyr", "billig", 4000, 3600, "ok"), "dyr")
+        self.assertEqual(L.effective_state("normal", "billig", 600, 3600, "kulde"), "normal")  # beskyttelse bryder hold
+
+    def test_targets(self):
+        self.assertEqual(L.room_target("billig", 21, None, P), 22)
+        self.assertEqual(L.room_target("billig", 21, 24.5, P), 21)       # rum over max
+        self.assertEqual(L.room_target("dyr", 21, 18, P), 21)           # rum under min
+        self.assertEqual(L.room_target("dyr", 21, 21, P), 20)
+        self.assertEqual(L.room_target("ude", 21, None, P), 18)
+        self.assertEqual(L.water_target("billig", False, None, 0, NOW, P), 55)
+        self.assertEqual(L.water_target("dyr", False, None, 0, NOW, P), 45)
+        self.assertEqual(L.water_target("normal", True, None, 0, NOW, P), 38)
+        self.assertEqual(L.water_target("normal", True, NOW + timedelta(hours=1), 52, NOW, P), 52)
+        self.assertEqual(L.water_target("ude", False, None, 0, NOW, P), 40)
+
+    def test_water_plan(self):
+        s = day([2.0] * 14 + [0.5] * 4 + [2.0] * 6)   # billigt kl. 02-06 lokal-ish (t 14..18 fra start)
+        # alt ok når beholder varm nok
+        plan = L.water_plan(s, NOW, 55, [(23, 0, 45)], P)
+        self.assertEqual(plan[0].status, "ok")
+        # kold beholder -> plan i den billige blok, ikke lige nu
+        s2 = day([2.0] * 24) + [L.Slot(NOW + timedelta(hours=h, minutes=15*q), NOW + timedelta(hours=h, minutes=15*q+15), 0.3 if 3 <= h < 6 else 2.0)
+                                 for h in range(0, 24) for q in range(4)]
+        plan = L.water_plan(s2, NOW, 30, [(23, 0, 50)], P)
+        self.assertEqual(plan[0].status, "plan")
+        b = plan[0]
+        self.assertTrue(NOW.timestamp() + 3 * 3600 - 1 <= b.start or b.end <= NOW.timestamp() + 6 * 3600 + 900)
+        self.assertGreaterEqual(b.target, 50); self.assertLessEqual(b.target, 55)
+        # umulig frist -> 'nu'
+        plan = L.water_plan(s2, NOW, 20, [(13, 0, 55)], P)
+        self.assertEqual(plan[0].status, "nu")
+
+    def test_cheapest_block(self):
+        s = day([2.0] * 12 + [1.0] * 2 + [0.1] * 3 + [2.0] * 7)
+        self.assertEqual(L.cheapest_block(s, NOW, 2), NOW + timedelta(hours=2))
+
+if __name__ == "__main__":
+    unittest.main()

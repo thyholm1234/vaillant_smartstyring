@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.util import dt as dt_util
+
+from .const import INTEGRATORS, PERIODS, WINDOWS
+
+from .entity import VaillantEntity
+
+# key i data, navn, enhed, device_class
+SENSORS = [
+    ("level", "VP prisniveau", None, None),
+    ("rank", "VP prisrang", "%", None),
+    ("wanted", "VP tilstand ønsket", None, None),
+    ("state", "VP styringstilstand", None, None),
+    ("protection", "VP beskyttelse", None, None),
+    ("reason", "VP styring årsag", None, None),
+    ("target_day", "VP mål rum dag", "°C", SensorDeviceClass.TEMPERATURE),
+    ("target_night", "VP mål rum nat", "°C", SensorDeviceClass.TEMPERATURE),
+    ("target_water", "VP mål varmt vand", "°C", SensorDeviceClass.TEMPERATURE),
+    ("next_dear", "VP næste dyre periode", None, SensorDeviceClass.TIMESTAMP),
+    ("next_dear_avg", "VP næste dyre periode snitpris", "kr/kWh", None),
+    ("forvarm_ratio", "VP forvarm prisforhold", "x", None),
+    ("forecast_min", "VP prognose min", "°C", SensorDeviceClass.TEMPERATURE),
+    ("water_plan", "VP vand plan", None, None),
+    ("cheapest_block", "VP billigste vandblok start", None, SensorDeviceClass.TIMESTAMP),
+    ("pause_until", "VP pause til", None, SensorDeviceClass.TIMESTAMP),
+]
+
+
+M, TS = SensorStateClass.MEASUREMENT, SensorDeviceClass.TIMESTAMP
+# (sektion, nøgle, navn, enhed, device_class, state_class)
+MEASURED = [
+    ("basic", "varmeeffekt", "VP varmeeffekt", "kW", SensorDeviceClass.POWER, M),
+    ("basic", "varmeeffekt_rum", "VP varmeeffekt rum", "kW", SensorDeviceClass.POWER, M),
+    ("basic", "cop", "VP COP", None, None, M),
+    ("basic", "elomkostningsrate", "VP elomkostningsrate", "DKK/h", None, M),
+    ("basic", "referenceomkostningsrate", "VP referenceomkostningsrate", "DKK/h", None, M),
+    ("derived", "varmeproduktion_opvarmning", "VP varmeproduktion opvarmning", "kWh", "energy", "total_increasing"),
+    ("derived", "varmeproduktion_vand", "VP varmeproduktion varmt vand", "kWh", "energy", "total_increasing"),
+    ("derived", "varmeproduktion_total", "VP varmeproduktion total", "kWh", "energy", "total_increasing"),
+    ("derived", "varme_opvarmning", "VP varme opvarmning", "kWh", "energy", "total_increasing"),
+    ("derived", "varme_vand", "VP varme varmt vand", "kWh", "energy", "total_increasing"),
+    ("derived", "varme_total", "VP varme total", "kWh", "energy", "total_increasing"),
+    ("derived", "temperaturloft", "VP temperaturløft", "K", None, M),
+    ("derived", "delta_t", "VP delta T", "K", None, M),
+    ("derived", "vf1_afvigelse", "VP VF1 afvigelse fra fremløb", "K", None, M),
+    ("derived", "kappe_varmezone", "VP kappe varmezone", "°C", SensorDeviceClass.TEMPERATURE, M),
+    ("derived", "loft_fremlob_ude", "VP løft fremløb-ude", "K", None, M),
+    ("derived", "carnot", "VP Carnot-virkningsgrad", "%", None, M),
+    ("derived", "forventet_cop_ude", "VP forventet COP ved udetemp", None, None, M),
+    ("derived", "forventet_cop_typeskilt", "VP forventet COP typeskilt", None, None, M),
+    ("derived", "cop_vs_typeskilt", "VP COP i forhold til typeskilt", "%", None, M),
+    ("derived", "cop_i_dag", "VP COP i dag", None, None, M),
+    ("derived", "cop_maned", "VP COP måned", None, None, M),
+    ("derived", "besparelse_i_dag", "VP besparelse i dag", "DKK", "monetary", "total"),
+    ("derived", "besparelse_maned", "VP besparelse måned", "DKK", "monetary", "total"),
+    ("derived", "betalt_elpris_i_dag", "VP betalt elpris i dag", "DKK/kWh", None, M),
+    ("derived", "varmepris_i_dag", "VP varmepris i dag", "DKK/kWh", None, M),
+    ("derived", "kwh_pr_start", "VP kWh pr kompressorstart", "kWh", None, M),
+    ("derived", "timer_pr_start", "VP timer pr kompressorstart", "h", None, M),
+    ("derived", "scop_livstid", "VP SCOP livstid", None, None, M),
+    ("derived", "scop_livstid_rum", "VP SCOP livstid rumvarme", None, None, M),
+    ("derived", "scop_livstid_vand", "VP SCOP livstid varmt vand", None, None, M),
+    ("derived", "scop_beregnet_rum", "VP SCOP beregnet rumvarme", None, None, M),
+    ("derived", "scop_beregnet_samlet", "VP SCOP beregnet samlet", None, None, M),
+    ("derived", "malt_rumvarme_pr_doegn", "VP målt rumvarme pr døgn", "kWh", None, M),
+    ("derived", "malt_varmetab_pr_grad", "VP målt varmetab pr grad", "W/K", None, M),
+    ("derived", "flow_maal_aktuelt", "VP flow mål aktuelt", "L/h", None, M),
+    ("derived", "flow_afvigelse", "VP flow afvigelse", "L/h", None, M),
+    ("derived", "dt_ved_flow_maal", "VP ΔT ved flow-mål", "K", None, M),
+    ("derived", "flow_fra_varme_dt", "VP flow fra varme og ΔT", "L/h", None, M),
+    ("derived", "anbefalet_pumpe", "VP anbefalet pumpe", "%", None, M),
+    ("derived", "flow_ved_konf_pumpe", "VP flow ved konf pumpe", "L/h", None, M),
+    ("derived", "pumpe_flow_model", "VP pumpe flow model", None, None, None),
+    ("derived", "radiatorkreds_flow", "VP radiatorkreds flow målt", "l/h", None, M),
+    ("derived", "abonnement_pr_dag", "VP abonnement pr dag", "DKK/d", None, M),
+    ("derived", "dage_siden_kurve", "VP dage siden kurveaendring", "d", None, M),
+    ("top", "legionella_plan", "VP legionella plan", None, TS, None),
+    ("top", "leg_last", "VP legionella sidst", None, TS, None),
+    ("top", "curve_at", "VP varmekurve sidst ændret", None, TS, None),
+    ("top", "lock_until", "VP vand laast til", None, TS, None),
+    ("top", "last_charged", "VP vand sidst opladet", None, TS, None),
+    ("top", "curve_last", "VP varmekurve sidste værdi", None, None, None),
+    ("top", "scop_start_ts", "VP SCOP start", None, TS, None),
+    ("top", "pump_card_text", "VP pumpe flow kort", None, None, None),
+]
+
+
+async def async_setup_entry(hass, entry, async_add_entities):
+    from .const import DOMAIN
+    c = hass.data[DOMAIN][entry.entry_id]
+    ents: list = [VSensor(c, *s) for s in SENSORS]
+    ents += [VMeasured(c, sec, k, n, u, dc, sc) for sec, k, n, u, dc, sc in MEASURED]
+    ents += [VMeter(c, "integrators", k, n, u, dc, "total_increasing") for k, n, _s, dc, u in INTEGRATORS]
+    ents += [VMeter(c, "periods", k, n, u, dc, "total_increasing" if dc else SensorStateClass.TOTAL)
+             for k, n, _c, _s, dc, u in PERIODS]
+    for k, n, _h, _s, kind, u in WINDOWS:
+        ents.append(VMeter(c, "windows", k, n, u, None, M, sub="mean" if kind == "mean" else "change"))
+    async_add_entities(ents)
+
+
+def _dc(v):
+    return SensorDeviceClass(v) if isinstance(v, str) else v
+
+
+def _sc(v):
+    return SensorStateClass(v) if isinstance(v, str) else v
+
+
+class VMeasured(VaillantEntity, SensorEntity):
+    _ent_domain = "sensor"
+    def __init__(self, coordinator, section, key, name, unit, dc, sc) -> None:
+        super().__init__(coordinator, f"m_{key}", name)
+        self._sec, self._key = section, key
+        self._attr_native_unit_of_measurement, self._attr_device_class, self._attr_state_class = unit, _dc(dc), _sc(sc)
+
+    @property
+    def native_value(self):
+        d = self.coordinator.data or {}
+        v = (d if self._sec == "top" else d.get(self._sec, {})).get(self._key)
+        if v is not None and self._attr_device_class == TS:
+            return dt_util.as_utc(v)
+        return v
+
+
+class VMeter(VaillantEntity, SensorEntity):
+    _ent_domain = "sensor"
+    def __init__(self, coordinator, section, key, name, unit, dc, sc, sub=None) -> None:
+        super().__init__(coordinator, f"mt_{key}", name)
+        self._sec, self._key, self._sub = section, key, sub
+        self._attr_native_unit_of_measurement, self._attr_device_class, self._attr_state_class = unit, _dc(dc), _sc(sc)
+
+    @property
+    def native_value(self):
+        v = ((self.coordinator.data or {}).get(self._sec) or {}).get(self._key)
+        if self._sub and isinstance(v, dict):
+            v = v.get(self._sub)
+        return round(v, 3) if isinstance(v, float) else v
+
+    @property
+    def extra_state_attributes(self):
+        if self._sec == "windows" and self._sub == "change":
+            v = ((self.coordinator.data or {}).get("windows") or {}).get(self._key) or {}
+            return {"age_coverage_ratio": v.get("cov")}
+        return None
+
+
+class VSensor(VaillantEntity, SensorEntity):
+    _ent_domain = "sensor"
+    def __init__(self, coordinator, key, name, unit, dc) -> None:
+        super().__init__(coordinator, key, name)
+        self._key = key
+        self._attr_native_unit_of_measurement = unit
+        self._attr_device_class = dc
+
+    @property
+    def native_value(self):
+        v = (self.coordinator.data or {}).get(self._key)
+        if v is not None and self._attr_device_class == SensorDeviceClass.TIMESTAMP:
+            return dt_util.as_utc(v)
+        if self._key == "reason" and isinstance(v, str):
+            return v[:255]
+        return v
+
+    @property
+    def extra_state_attributes(self):
+        if self._key == "state":
+            d = self.coordinator.data or {}
+            return {"onsket": d.get("wanted"), "beskyttelse": d.get("protection")}
+        return None
