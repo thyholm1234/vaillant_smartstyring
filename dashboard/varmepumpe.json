@@ -2,6 +2,669 @@
  "title": "Varmepumpe",
  "views": [
   {
+   "title": "Plan",
+   "path": "plan",
+   "icon": "mdi:chart-timeline-variant",
+   "type": "sections",
+   "max_columns": 2,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:mushroom-chips-card",
+       "alignment": "center",
+       "chips": [
+        {
+         "type": "template",
+         "icon": "mdi:chart-timeline-variant",
+         "icon_color": "{{ 'green' if state_attr('sensor.vp_plan','aktiv') else 'grey' }}",
+         "content": "{{ 'Plan aktiv' if state_attr('sensor.vp_plan','aktiv') else 'Plan ikke aktiv' }} · {{ states('sensor.vp_plan') }} K"
+        },
+        {
+         "type": "template",
+         "icon": "mdi:cash-fast",
+         "icon_color": "green",
+         "content": "Plan sparer {{ states('sensor.vp_plan_forventet_besparelse_24_t') }} kr (24 t)"
+        },
+        {
+         "type": "template",
+         "icon": "mdi:history",
+         "icon_color": "teal",
+         "content": "Backtest 7 d: {{ states('sensor.vp_backtest') }} kr opnået · {{ states('sensor.vp_backtest_effektivitet') }} % af mulig"
+        },
+        {
+         "type": "template",
+         "icon": "mdi:brain",
+         "icon_color": "purple",
+         "content": "Lært: COP×{{ states('sensor.vp_laering_cop_faktor') }} · {{ states('sensor.vp_laering_varmetab') }} W/K"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:apexcharts-card",
+       "graph_span": "48h",
+       "span": {
+        "start": "day"
+       },
+       "now": {
+        "show": true,
+        "label": "nu"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 260
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "tooltip": {
+          "enabled": false
+         }
+        },
+        "stroke": {
+         "width": 2
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Rumtemperatur · plan, faktisk og komfortbånd",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Planlagt",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#ffa726",
+         "stroke_width": 2,
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.temp]);",
+         "extend_to": false
+        },
+        {
+         "entity": "sensor.heating_ebusd_700_z1roomtemp",
+         "name": "Faktisk (rum)",
+         "type": "line",
+         "color": "#ffee58",
+         "stroke_width": 3,
+         "extend_to": false,
+         "group_by": {
+          "duration": "15min",
+          "func": "avg"
+         }
+        },
+        {
+         "entity": "sensor.vp_mal_rum_dag",
+         "name": "Måltemperatur til VRC700",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#4fc3f7",
+         "stroke_width": 1,
+         "extend_to": false
+        },
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Min",
+         "type": "line",
+         "color": "#5c6bc0",
+         "stroke_width": 1,
+         "data_generator": "const a=hass.states['sensor.vp_plan']?.attributes; const t=(a?.timeline)||[]; return t.length?[[new Date(t[0].t).getTime()-24*3600e3,a.min],[new Date(t[t.length-1].t).getTime(),a.min]]:[];",
+         "show": {
+          "in_header": false,
+          "legend_value": false
+         }
+        },
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Max",
+         "type": "line",
+         "color": "#ef5350",
+         "stroke_width": 1,
+         "data_generator": "const a=hass.states['sensor.vp_plan']?.attributes; const t=(a?.timeline)||[]; return t.length?[[new Date(t[0].t).getTime()-24*3600e3,a.max],[new Date(t[t.length-1].t).getTime(),a.max]]:[];",
+         "show": {
+          "in_header": false,
+          "legend_value": false
+         }
+        }
+       ],
+       "yaxis": [
+        {
+         "decimals": 1,
+         "apex_config": {
+          "title": {
+           "text": "°C"
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:apexcharts-card",
+       "graph_span": "24h",
+       "span": {
+        "start": "hour",
+        "offset": "-23h"
+       },
+       "now": {
+        "show": true,
+        "label": "nu"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 260
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "tooltip": {
+          "enabled": false
+         }
+        },
+        "stroke": {
+         "width": 2
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Kompressor og temperaturer",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.heating_ebusd_hmu_rundatacompressorspeed",
+         "name": "Kompressor",
+         "type": "area",
+         "color": "#29b6f6",
+         "yaxis_id": "hz",
+         "opacity": 0.35,
+         "extend_to": false,
+         "group_by": {
+          "duration": "5min",
+          "func": "avg"
+         }
+        },
+        {
+         "entity": "sensor.heating_ebusd_hmu_flowtemp",
+         "name": "Fremløb",
+         "type": "line",
+         "color": "#ff7043",
+         "yaxis_id": "c",
+         "extend_to": false,
+         "group_by": {
+          "duration": "5min",
+          "func": "avg"
+         }
+        },
+        {
+         "entity": "sensor.heating_ebusd_700_displayedoutsidetemp",
+         "name": "Ude",
+         "type": "line",
+         "color": "#cfd8dc",
+         "yaxis_id": "c",
+         "extend_to": false,
+         "group_by": {
+          "duration": "15min",
+          "func": "avg"
+         }
+        },
+        {
+         "entity": "sensor.heating_ebusd_700_hwcstoragetemp",
+         "name": "Vandtank",
+         "type": "line",
+         "color": "#ffab91",
+         "stroke_width": 1,
+         "yaxis_id": "c",
+         "extend_to": false,
+         "group_by": {
+          "duration": "15min",
+          "func": "avg"
+         }
+        },
+        {
+         "entity": "sensor.vp_mal_rum_dag",
+         "name": "Rummål",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#fff176",
+         "stroke_width": 1,
+         "yaxis_id": "c",
+         "extend_to": false
+        }
+       ],
+       "yaxis": [
+        {
+         "id": "hz",
+         "min": 0,
+         "decimals": 0,
+         "apex_config": {
+          "title": {
+           "text": "Hz / %"
+          }
+         }
+        },
+        {
+         "id": "c",
+         "opposite": true,
+         "decimals": 0,
+         "apex_config": {
+          "title": {
+           "text": "°C"
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:apexcharts-card",
+       "graph_span": "48h",
+       "span": {
+        "start": "day"
+       },
+       "now": {
+        "show": true,
+        "label": "nu"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 240
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "tooltip": {
+          "enabled": false
+         }
+        },
+        "stroke": {
+         "width": 2
+        },
+        "plotOptions": {
+         "bar": {
+          "columnWidth": "70%"
+         }
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Elforbrug pr. time",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Forventet",
+         "type": "column",
+         "color": "#ffb74d",
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.el]);",
+         "show": {
+          "extremas": false
+         }
+        },
+        {
+         "entity": "sensor.vp_elforbrug_malt",
+         "name": "Faktisk",
+         "type": "column",
+         "color": "#66bb6a",
+         "extend_to": false,
+         "group_by": {
+          "duration": "1h",
+          "func": "delta"
+         }
+        }
+       ],
+       "yaxis": [
+        {
+         "min": 0,
+         "decimals": 1,
+         "apex_config": {
+          "title": {
+           "text": "kWh"
+          }
+         }
+        }
+       ]
+      },
+      {
+       "type": "custom:apexcharts-card",
+       "graph_span": "48h",
+       "span": {
+        "start": "day"
+       },
+       "now": {
+        "show": true,
+        "label": "nu"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 240
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "tooltip": {
+          "enabled": false
+         }
+        },
+        "stroke": {
+         "width": 2
+        },
+        "plotOptions": {
+         "bar": {
+          "columnWidth": "70%"
+         }
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Varmeproduktion pr. time",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Forventet",
+         "type": "column",
+         "color": "#ffb74d",
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.q]);",
+         "show": {
+          "extremas": false
+         }
+        },
+        {
+         "entity": "sensor.vp_rumvarme_malt",
+         "name": "Faktisk (rum)",
+         "type": "column",
+         "color": "#26c6da",
+         "extend_to": false,
+         "group_by": {
+          "duration": "1h",
+          "func": "delta"
+         }
+        }
+       ],
+       "yaxis": [
+        {
+         "min": 0,
+         "decimals": 1,
+         "apex_config": {
+          "title": {
+           "text": "kWh"
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:apexcharts-card",
+       "graph_span": "48h",
+       "span": {
+        "start": "day"
+       },
+       "now": {
+        "show": true,
+        "label": "nu"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 260
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "tooltip": {
+          "enabled": false
+         }
+        },
+        "stroke": {
+         "width": 2
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Omkostning pr. time",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Plan",
+         "type": "column",
+         "color": "#ffb74d",
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.cost]);"
+        },
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Uden flytning (holder temp.)",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#90a4ae",
+         "stroke_width": 1,
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.hold_cost]);"
+        },
+        {
+         "entity": "sensor.vp_elomkostning",
+         "name": "Faktisk",
+         "type": "column",
+         "color": "#66bb6a",
+         "extend_to": false,
+         "group_by": {
+          "duration": "1h",
+          "func": "delta"
+         }
+        }
+       ],
+       "yaxis": [
+        {
+         "min": 0,
+         "decimals": 2,
+         "apex_config": {
+          "title": {
+           "text": "kr"
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:apexcharts-card",
+       "graph_span": "48h",
+       "span": {
+        "start": "day"
+       },
+       "now": {
+        "show": true,
+        "label": "nu"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 260
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "tooltip": {
+          "enabled": false
+         }
+        },
+        "stroke": {
+         "width": 2
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Elpris, COP og varmepris",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Elpris",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#ef5350",
+         "yaxis_id": "kr",
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.price]);"
+        },
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Varmepris (el ÷ COP)",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#ffa726",
+         "stroke_width": 3,
+         "yaxis_id": "kr",
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.heat_price]);"
+        },
+        {
+         "entity": "sensor.vp_plan",
+         "name": "COP forventet",
+         "type": "line",
+         "color": "#26c6da",
+         "stroke_width": 1,
+         "yaxis_id": "cop",
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.cop]);"
+        }
+       ],
+       "yaxis": [
+        {
+         "id": "kr",
+         "decimals": 2,
+         "apex_config": {
+          "title": {
+           "text": "kr/kWh"
+          }
+         }
+        },
+        {
+         "id": "cop",
+         "opposite": true,
+         "decimals": 1,
+         "apex_config": {
+          "title": {
+           "text": "COP"
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:apexcharts-card",
+       "graph_span": "30d",
+       "span": {
+        "end": "day"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 240
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "type": "datetime"
+        },
+        "stroke": {
+         "width": 2
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Backtest pr. døgn · varmeudgift (kr)",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.vp_backtest",
+         "name": "Uden flytning",
+         "type": "column",
+         "color": "#90a4ae",
+         "data_generator": "const d=(hass.states['sensor.vp_backtest']?.attributes?.days)||[]; return d.map(x=>[new Date(x.d+'T12:00:00').getTime(), x.base]);"
+        },
+        {
+         "entity": "sensor.vp_backtest",
+         "name": "Faktisk",
+         "type": "column",
+         "color": "#66bb6a",
+         "data_generator": "const d=(hass.states['sensor.vp_backtest']?.attributes?.days)||[]; return d.map(x=>[new Date(x.d+'T12:00:00').getTime(), x.actual]);"
+        },
+        {
+         "entity": "sensor.vp_backtest",
+         "name": "Ideelt (fuld forudsigelse)",
+         "type": "column",
+         "color": "#ffb74d",
+         "data_generator": "const d=(hass.states['sensor.vp_backtest']?.attributes?.days)||[]; return d.map(x=>[new Date(x.d+'T12:00:00').getTime(), x.ideal]);"
+        }
+       ],
+       "yaxis": [
+        {
+         "min": 0,
+         "decimals": 0
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
    "title": "Oversigt",
    "path": "oversigt",
    "icon": "mdi:heat-pump",

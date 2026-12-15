@@ -22,6 +22,18 @@ Elprisen alene afgør ikke, hvornår der er billigst varme. Før prisniveau, for
 COP i kvarteret beregnes af en Carnot-model kalibreret til typeskiltet (4,1 ved A7/W45) med afrimningstab, ud fra **prognosens udetemperatur** (kræver en `weather`-entitet; ellers bruges aktuel udetemp, og prisen er uændret) og **fremløbstemperaturen efter varmekurven** (`hc1min`/`hc1max`). Varmt vand og legionella bruger deres egne (højere) temperaturer. En kold nat med 10 % billigere el taber derfor til en mild eftermiddag. Negative priser røres ikke.
 `VP COP-vægt i prisstyring` (0–100 %, standard 100) skalerer effekten; 0 giver ren elpris som før.
 
+## Optimeret rumplan (MPC) og backtest
+Hver kvarter beregnes en **plan for de næste op til 48 timer** (dynamisk programmering, ~0,1 s). Planen vælger time for time, hvor meget varme der skal produceres, så rumtemperaturen holder sig i komfortbåndet (`VP min/max rumtemp`) til lavest mulig pris:
+
+`pris = (elpris + kWh-straf) · varme / COP  +  komfortstraf · (afvigelse fra basis)²`
+
+COP kommer fra den lærte model, husets varmebehov (inkl. sol og vind) fra den lærte varmebehovsmodel, og husets varmekapacitet fra `VP plan husets varmekapacitet` (eller lært, hvis du har en rumføler). Den planlagte rumtemperatur skrives som måltemperatur til VRC700 (afrundet til 0,5 °C). Beskyttelser (failsafe, bagud, kulde), pause og ude/ferie har altid forrang. Slå planen fra med `VP optimeret rumplan (MPC)` for at gå tilbage til de faste tillæg/fradrag.
+Justér med `VP plan komfortstraf` (højere = mere stabil temperatur), `VP plan kWh-straf` og min/max varmeeffekt.
+
+**Backtest kører altid.** Hver time gemmes behov, COP og pris. Efter hvert døgn beregnes varmeudgiften i tre scenarier med samme COP-model, så kun *timingen* tæller: *uden flytning*, *faktisk* og *ideel* (fuld forudsigelse). Sensorerne `VP backtest …` viser opnået besparelse, mulig besparelse og effektivitet de seneste 7 døgn. Testsuiten kræver desuden, at planlæggeren aldrig er dyrere end ingen flytning. Eget historik-data kan prøves med `python3 tools/backtest_csv.py data.csv` (kolonner: start, q, need, cop, price).
+
+Første fane i dashboardet (**Plan**) viser rumtemperatur (plan, faktisk, bånd), kompressor og temperaturer, forventet mod faktisk el/varme/omkostning, el- og varmepris, og backtest pr. døgn. Kræver `apexcharts-card` og `mushroom`.
+
 ## Selvlæring
 Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever genstart; nulstil med `learning_reset`):
 - **COP:** måler varme/el pr. bin (udetemp 2 K × fremløb 5 K) og korrigerer Carnot-modellen. Få data trækker mod typeskiltet, mere data mod målingerne (Bayesiansk indsnævring, langsom glemsel).
@@ -58,7 +70,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 47 tests: ren logik + integration i HA-kerne
+pytest            # 58 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens

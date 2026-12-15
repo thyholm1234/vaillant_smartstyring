@@ -76,7 +76,7 @@ MEASURED = [
     ("derived", "radiatorkreds_flow", "VP radiatorkreds flow målt", "l/h", None, M),
     ("derived", "abonnement_pr_dag", "VP abonnement pr dag", "DKK/d", None, M),
     ("derived", "dage_siden_kurve", "VP dage siden kurveaendring", "d", None, M),
-    ("learn", "cop_faktor", "VP læring COP-faktor (målt/model)", None, None, M),
+    ("learn", "cop_faktor", "VP læring COP-faktor", None, None, M),
     ("learn", "cop_tillid", "VP læring COP tillid", None, None, M),
     ("learn", "cop_kwh", "VP læring COP datamængde", "kWh", None, M),
     ("learn", "varmetab_wk", "VP læring varmetab", "W/K", None, M),
@@ -89,6 +89,13 @@ MEASURED = [
     ("learn", "model_fejl_kw", "VP læring modelfejl", "kW", None, M),
     ("learn", "model_tillid", "VP læring varmebehov tillid", None, None, M),
     ("learn", "timer_laert", "VP læring timer", "h", None, M),
+    ("backtest", "opnaaet_kr", "VP backtest opnået besparelse 7 d", "DKK", None, M),
+    ("backtest", "potentiale_kr", "VP backtest mulig besparelse 7 d", "DKK", None, M),
+    ("backtest", "effektivitet", "VP backtest effektivitet", "%", None, M),
+    ("backtest", "opnaaet_pct", "VP backtest besparelse af varmeregning", "%", None, M),
+    ("backtest", "dage", "VP backtest dage", "d", None, M),
+    ("plan", "besparelse_24t", "VP plan forventet besparelse 24 t", "DKK", None, M),
+    ("plan", "plan_kr_24t", "VP plan elomkostning 24 t", "DKK", None, M),
     ("top", "legionella_plan", "VP legionella plan", None, TS, None),
     ("top", "leg_last", "VP legionella sidst", None, TS, None),
     ("top", "curve_at", "VP varmekurve sidst ændret", None, TS, None),
@@ -110,6 +117,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
              for k, n, _c, _s, dc, u in PERIODS]
     for k, n, _h, _s, kind, u in WINDOWS:
         ents.append(VMeter(c, "windows", k, n, u, None, M, sub="mean" if kind == "mean" else "change"))
+    ents.append(VPlan(c))
+    ents.append(VBacktest(c))
     async_add_entities(ents)
 
 
@@ -182,3 +191,44 @@ class VSensor(VaillantEntity, SensorEntity):
             d = self.coordinator.data or {}
             return {"onsket": d.get("wanted"), "beskyttelse": d.get("protection")}
         return None
+
+
+class VPlan(VaillantEntity, SensorEntity):
+    """Tilstand = planlagt rumtemperatur-afvigelse nu; attributten ``timeline`` driver dashboardets grafer."""
+    _ent_domain = "sensor"
+    _unrecorded_attributes = frozenset({"timeline"})
+
+    def __init__(self, coordinator) -> None:
+        super().__init__(coordinator, "plan", "VP plan")
+        self._attr_native_unit_of_measurement = "K"
+
+    @property
+    def native_value(self):
+        return ((self.coordinator.data or {}).get("plan") or {}).get("offset")
+
+    @property
+    def extra_state_attributes(self):
+        pl = (self.coordinator.data or {}).get("plan") or {}
+        return {"timeline": pl.get("timeline") or [], "aktiv": pl.get("aktiv"),
+                "base_dag": self.coordinator.p["rum_dag_basis"],
+                "min": self.coordinator.p["min_rumtemp"], "max": self.coordinator.p["max_rumtemp"]}
+
+
+class VBacktest(VaillantEntity, SensorEntity):
+    """Tilstand = opnået besparelse seneste 7 døgn (kr); attributten ``days`` er døgn-for-døgn-tallene."""
+    _ent_domain = "sensor"
+    _unrecorded_attributes = frozenset({"days"})
+
+    def __init__(self, coordinator) -> None:
+        super().__init__(coordinator, "backtest", "VP backtest")
+        self._attr_native_unit_of_measurement = "DKK"
+
+    @property
+    def native_value(self):
+        return ((self.coordinator.data or {}).get("backtest") or {}).get("opnaaet_kr")
+
+    @property
+    def extra_state_attributes(self):
+        b = (self.coordinator.data or {}).get("backtest") or {}
+        return {"days": b.get("alle_dage") or [], "potentiale_kr": b.get("potentiale_kr"),
+                "effektivitet": b.get("effektivitet")}

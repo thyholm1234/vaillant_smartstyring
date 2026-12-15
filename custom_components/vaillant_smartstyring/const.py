@@ -46,6 +46,11 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("pris_altid_billig", "VP pris altid billig", -1, 5, 0.05, "kr/kWh", -1),
     ("pris_altid_dyr", "VP pris altid dyr", 0, 10, 0.05, "kr/kWh", 10),
     ("cop_vaegt", "VP COP-vægt i prisstyring", 0, 100, 5, "%", 100),
+    ("komfort_straf", "VP plan komfortstraf", 0, 3, 0.05, "kr/K²/t", 0.4),
+    ("kwh_straf", "VP plan kWh-straf", 0, 2, 0.05, "kr/kWh", 0),
+    ("plan_kapacitet", "VP plan husets varmekapacitet", 2, 40, 0.5, "kWh/K", 8),
+    ("plan_max_varme", "VP plan max varmeeffekt", 3, 20, 0.5, "kW", 9),
+    ("plan_min_varme", "VP plan min varmeeffekt", 0.5, 5, 0.1, "kW", 1.5),
     ("min_varighed", "VP min varighed", 15, 180, 15, "min", 30),
     ("min_rumtemp", "VP min rumtemp", 14, 24, 0.5, "°C", 19),
     ("max_rumtemp", "VP max rumtemp", 19, 28, 0.5, "°C", 24),
@@ -101,6 +106,7 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
 # key, navn, standard  (nøgle = tidligere input_boolean.vp_<key>)
 SWITCHES: list[tuple[str, str, bool]] = [
     ("smart_prisstyring", "VP smart prisstyring", False),
+    ("mpc_planlaegning", "VP optimeret rumplan (MPC)", True),
     ("vejr_forvarmning", "VP vejr forvarmning", False),
     ("prisforvarmning", "VP prisforvarmning", False),
     ("vand_plan", "VP vand plan", False),

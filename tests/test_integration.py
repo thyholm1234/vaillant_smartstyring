@@ -75,7 +75,22 @@ async def test_entities_created(hass, setup):
     assert st.get("sensor.vp_styringstilstand").state == "fra"          # slukket fra start
 
 
+async def test_mpc_plan_is_published_and_bounded(hass, setup, mqtt_mock):
+    await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
+    await hass.async_block_till_done()
+    plan = hass.states.get("sensor.vp_plan")
+    assert plan is not None and plan.state not in ("unknown", "unavailable")
+    tl = plan.attributes["timeline"]
+    assert len(tl) >= 6
+    lo, hi = plan.attributes["min"], plan.attributes["max"]
+    assert all(lo - 1e-6 <= t["temp"] <= hi + 1e-6 for t in tl)
+    day = float(hass.states.get("sensor.vp_mal_rum_dag").state)
+    assert lo <= day <= hi
+    assert hass.states.get("sensor.vp_backtest") is not None
+
+
 async def test_smart_control_writes_targets(hass, setup, mqtt_mock):
+    await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_mpc_planlaegning"}, blocking=True)
     await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
     await hass.async_block_till_done()
     assert hass.states.get("sensor.vp_prisniveau").state == "billig"
@@ -193,3 +208,14 @@ async def test_legionella_plan_and_water_plan(hass, setup):
     hass.states.async_set(f"sensor.{EP}_700_hwcstoragetemp", "30")
     await coord.async_refresh()
     assert hass.states.get("sensor.vp_vand_plan").state.count("|") >= 5
+
+
+async def test_plan_view_entities_exist(hass, setup):
+    """Alle vp-entiteter som dashboardets første side bruger, findes."""
+    import json, pathlib, re
+    d = json.loads((pathlib.Path(__file__).parent.parent / "dashboard" / "varmepumpe.json").read_text())
+    view = next(v for v in d["views"] if v["path"] == "plan")
+    ids = set(re.findall(r"(?:sensor|switch|number|binary_sensor)\.vp_[a-z0-9_]+", json.dumps(view)))
+    assert {"sensor.vp_plan", "sensor.vp_backtest", "sensor.vp_elforbrug_malt"} <= ids
+    missing = sorted(i for i in ids if hass.states.get(i) is None)
+    assert not missing, missing

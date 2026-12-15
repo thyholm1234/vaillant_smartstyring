@@ -16,7 +16,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import derived as drv
+from . import backtest as bt
 from . import learning, logic, metrics, schedule
+from . import plan as mpc
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
                     CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_TOMORROW,
                     CONF_WEATHER,
@@ -76,6 +78,13 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._hour = learning.HourAccumulator()
         self._learn_ts: float | None = None
         self._prev_room: tuple[int, float] | None = None
+        # MPC-plan og løbende backtest
+        self.plan_steps: list[mpc.PlanStep] = []
+        self._plan_key: tuple | None = None
+        self._plan_x0: float = 0.0
+        self._off_now: float = 0.0
+        self.history: list[dict] = []     # afsluttede timer (til backtest)
+        self.bt_days: list[dict] = []
         self._forecast_at: datetime | None = None
         self._state: str | None = None
         self._state_since: datetime = dt_util.utcnow()
@@ -138,6 +147,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.curve_last = sv.get("curve_last", 0.0)
         self.cop_learner.load(sv.get("cop_learner") or {})
         self.demand.load(sv.get("demand") or {})
+        self.history = list(sv.get("history") or [])
+        self.bt_days = list(sv.get("bt_days") or [])
         for grp, objs in (("integrators", self.integrators), ("periods", self.periods)):
             for k, o in objs.items():
                 if k in sv.get(grp, {}):
@@ -181,6 +192,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "leg_last": iso(self.leg_last), "leg_attempt": iso(self.leg_attempt),
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(),
+            "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:],
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
             "windows": {k: w.dump() for k, w in self.windows.items()},
@@ -248,7 +260,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         eff = self.demand.effective_outdoor(t_in, t_out, wind, sun)
         return t_out + self.demand.confidence() * (eff - t_out)
 
-    def _learn(self, x: dict, b: dict, now: datetime, outside: float | None, room: float | None) -> None:
+    def _learn(self, x: dict, b: dict, now: datetime, outside: float | None, room: float | None,
+               extra: dict | None = None) -> None:
         ts = now.timestamp()
         dt_s = ts - self._learn_ts if self._learn_ts else 0.0
         self._learn_ts = ts
@@ -262,14 +275,19 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         sun = learning.solar_index(
             learning.solar_elevation(self.hass.config.latitude, self.hass.config.longitude, now), cloud)
         status = x.get("status") or ""
+        need = cope = None
+        if outside is not None:
+            need = self.demand.predict(self._tin_set(now), outside, wind, sun)
+            cope = self.cop_learner.cop(outside, self._room_flow_fn()(outside), logic.cop_at)
         hwc = 1.0 if (b["kompressor"] and not status.startswith("heat_")) else 0.0
         prev_key = self._hour.hour
         done = self._hour.add(str(int(ts // 3600)), dt_s, {
-            "q": b["varmeeffekt_rum"], "to": outside, "w": wind, "s": sun, "hwc": hwc,
-            "tin": room if room is not None else self._tin_set(now), "room": room})
+            "q": b["varmeeffekt_rum"], "to": outside, "need": need, "cope": cope, "w": wind, "s": sun, "hwc": hwc,
+            "tin": room if room is not None else self._tin_set(now), "room": room, **(extra or {})})
         if not done or prev_key is None:
             return
         idx = int(prev_key)
+        self._record_hour(idx, done)
         droom = 0.0
         if done.get("room") is not None:
             if self._prev_room and self._prev_room[0] == idx - 1:
@@ -280,6 +298,118 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if done.get("hwc", 0) > 0.15 or "to" not in done or "q" not in done:
             return  # timen er forurenet af varmt vand
         self.demand.observe(done["q"], done["tin"], done["to"], done["w"], done["s"], droom, done["coverage"])
+
+    def _record_hour(self, idx: int, d: dict) -> None:
+        """Gem en afsluttet time til efterbetragtning (kun hvis nok data; varmt vand-timer uden varmetal)."""
+        if d.get("coverage", 0) < 0.66 or None in (d.get("price"), d.get("need"), d.get("cope")):
+            return
+        clean = d.get("hwc", 0) <= 0.15 and d.get("q") is not None
+        self.history.append({"i": idx, "q": round(d["q"], 3) if clean else None, "need": round(d["need"], 3),
+                             "cop": round(d["cope"], 2), "price": round(d["price"], 4),
+                             "off": round(d.get("off", 0.0), 2)})
+        self.history = self.history[-24 * 40:]
+        self._run_backtests()
+
+    def _plan_params(self) -> dict:
+        p = self.p
+        cap = p["plan_kapacitet"]
+        if self.room_sensor and self.demand.n > 150:
+            cap = max(self.demand.theta()[3], 2.0)      # lært varmekapacitet (kræver rumføler)
+        return dict(cap=cap, a=self.demand.theta()[0], qmax=p["plan_max_varme"], qmin=p["plan_min_varme"],
+                    lo=min(p["min_rumtemp"] - p["rum_dag_basis"], -0.5),
+                    hi=max(p["max_rumtemp"] - p["rum_dag_basis"], 0.5),
+                    comfort=p["komfort_straf"], kwh_pen=p["kwh_straf"])
+
+    def _run_backtests(self) -> None:
+        """Daglig efterbetragtning af alle afsluttede døgn der endnu ikke er målt."""
+        today = dt_util.now().date()
+        done = {d["d"] for d in self.bt_days}
+        by_day: dict[str, list[dict]] = {}
+        for r in self.history:
+            day = dt_util.as_local(datetime.fromtimestamp(r["i"] * 3600, dt_util.UTC)).date()
+            if day < today and day.isoformat() not in done:
+                by_day.setdefault(day.isoformat(), []).append(r)
+        pp = self._plan_params()
+        pp.pop("qmin", None)
+        for day, rows in sorted(by_day.items()):
+            res = bt.day_backtest(sorted(rows, key=lambda r: r["i"]), **pp)
+            if res:
+                self.bt_days.append({"d": day, **res})
+        self.bt_days = self.bt_days[-60:]
+
+    def _backtest_outputs(self) -> dict[str, Any]:
+        last = self.bt_days[-7:]
+        s = bt.summarize(last)
+        return {"dage": s["days"], "opnaaet_kr": s["achieved_kr"], "potentiale_kr": s["potential_kr"],
+                "effektivitet": s["efficiency"], "opnaaet_pct": s["achieved_pct"], "basis_kr": s["base_kr"],
+                "alle_dage": [{"d": d["d"], "base": d["base_kr"], "actual": d["actual_kr"], "ideal": d["ideal_kr"]}
+                              for d in self.bt_days[-30:]]}
+
+    async def _make_plan(self, now: datetime, slots: list[logic.Slot], outside: float | None,
+                         room: float | None) -> list[mpc.PlanStep]:
+        """Plan for op til 48 t. Genberegnes pr. kvarter (eller ved ændrede forudsætninger)."""
+        p = self.p
+        if outside is None or not slots:
+            return []
+        start = now.replace(minute=0, second=0, microsecond=0)
+        by_hour: dict[datetime, list[float]] = {}
+        for s in slots:
+            by_hour.setdefault(s.start.astimezone(now.tzinfo).replace(minute=0, second=0, microsecond=0), []).append(s.price)
+        temps = self.forecast_temps or [(now, outside)]
+        wx = self.forecast_wx
+        fmin = _num(self.hass, self.raw_entity("hc1min"), 25) or 25
+        fmax = _num(self.hass, self.raw_entity("hc1max"), 55) or 55
+        wind_now, cloud_now = self._wx_now(now)
+        hours: list[mpc.PlanHour] = []
+        for k in range(48):
+            t = start + timedelta(hours=k)
+            pr = by_hour.get(t)
+            if not pr:
+                break
+            mid = t + timedelta(minutes=30)
+            to = logic.temp_at(temps, mid)
+            near = min(wx, key=lambda w: abs((w[0] - mid).total_seconds())) if wx else None
+            wind = (near[2] if near and near[2] is not None else wind_now)
+            cloud = near[3] if near else cloud_now
+            sun = learning.solar_index(learning.solar_elevation(
+                self.hass.config.latitude, self.hass.config.longitude, mid), cloud)
+            tf = logic.flow_temp_for(to, fmin, fmax, p["balancetemperatur"])
+            hours.append(mpc.PlanHour(t, sum(pr) / len(pr), self.cop_learner.cop(to, tf, logic.cop_at),
+                                      self.demand.predict(self._tin_set(mid), to, wind, sun)))
+        if len(hours) < 6:
+            return []
+        pp = self._plan_params()
+        x0 = (room - self._tin_set(now)) if room is not None else self._plan_x0
+        key = (now.timestamp() // 900, round(x0, 1), tuple(sorted(pp.items())), len(hours), hours[0].price)
+        if key == self._plan_key and self.plan_steps:
+            return self.plan_steps
+        self.plan_steps = await self.hass.async_add_executor_job(
+            lambda: mpc.plan(hours, x0, **pp))
+        self._plan_key = key
+        return self.plan_steps
+
+    def _plan_outputs(self, steps: list[mpc.PlanStep], off: float | None, now: datetime) -> dict[str, Any]:
+        base = self.p["rum_dag_basis"]
+        tl = []
+        for s in steps:
+            hold = s.need / max(s.cop, 1.0) * s.price
+            tl.append({"t": s.start.isoformat(), "temp": round(base + s.x_end, 2), "q": s.q, "el": s.el,
+                       "cost": s.cost, "hold_cost": round(hold, 3), "price": round(s.price, 3),
+                       "cop": round(s.cop, 2), "need": round(s.need, 2),
+                       "heat_price": round(s.price / max(s.cop, 1.0), 3)})
+        plan_cost = sum(s.cost for s in steps[:24])
+        hold_cost = sum(t["hold_cost"] for t in tl[:24])
+        return {"offset": off, "aktiv": off is not None, "timeline": tl,
+                "plan_kr_24t": round(plan_cost, 2) if steps else None,
+                "hold_kr_24t": round(hold_cost, 2) if steps else None,
+                "besparelse_24t": round(hold_cost - plan_cost, 2) if steps else None}
+
+    def _plan_offset(self, now: datetime) -> tuple[float, mpc.PlanStep] | None:
+        start = now.replace(minute=0, second=0, microsecond=0)
+        for s in self.plan_steps:
+            if s.start == start:
+                return s.x_end, s
+        return None
 
     def _learn_outputs(self, now: datetime, outside: float | None) -> dict[str, Any]:
         th = self.demand.theta()
@@ -393,6 +523,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         heat_now = logic.price_now(slots, now)
         cur_price = heat_now if heat_now is not None else cur_price
 
+        cur_raw_price = _num(hass, self.price_entity)
         level = logic.price_level(slots, now, p)
         rank = logic.price_rank(slots, now, cur_price)
         nd = logic.next_expensive(slots, now, p)
@@ -427,6 +558,26 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         t_dag = logic.room_target(state, p["rum_dag_basis"], room, p)
         t_nat = logic.room_target(state, p["rum_nat_basis"], room, p)
+
+        # MPC: planlagt rumtemperatur erstatter de faste tillæg/fradrag (beskyttelser vinder altid)
+        steps: list[mpc.PlanStep] = []
+        plan_off = None
+        if self.sw["mpc_planlaegning"]:
+            hour_key = now.replace(minute=0, second=0, microsecond=0)
+            if getattr(self, "_plan_hour", None) != hour_key:
+                prev = [s for s in self.plan_steps if s.start == hour_key - timedelta(hours=1)]
+                if prev:
+                    self._plan_x0 = prev[0].x_end
+                self._plan_hour = hour_key
+            steps = await self._make_plan(now, raw_slots, outside_now, self._room_measured())
+            got = self._plan_offset(now) if steps else None
+            if got and state in logic.LEVELS and prot == "ok":
+                plan_off = got[0]
+                pp = self._plan_params()
+                t_dag = min(max(logic._half(p["rum_dag_basis"] + plan_off), p["min_rumtemp"]), p["max_rumtemp"])
+                t_nat = min(max(logic._half(p["rum_nat_basis"] + plan_off), p["rum_nat_basis"] + pp["lo"]),
+                            p["rum_nat_basis"] + pp["hi"])
+        self._off_now = plan_off or 0.0
         t_vand = logic.water_target(state, self.sw["vand_plan"], self.lock_until, self.lock_target, now, p)
 
         deadlines = []
@@ -444,6 +595,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                    outside=outside, power=_num(hass, self.e("currentconsumedpower", True), 0) or 0,
                                    room=room, left_min=left, p=p),
             "target_day": t_dag, "target_night": t_nat, "target_water": t_vand,
+            "plan": self._plan_outputs(steps, plan_off, now),
             "next_dear": nd[0] if nd else None, "next_dear_avg": round(nd[1], 3) if nd else None,
             "forvarm_ratio": ratio or None, "forecast_min": self.forecast_min,
             "water_plan": ";".join(b.encode() for b in plan), "cheapest_block": block_start,
@@ -451,7 +603,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
         x = self._raw()
-        self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured())
+        self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured(),
+                    {"price": cur_raw_price, "off": self._off_now})
+        data["backtest"] = self._backtest_outputs()
         data["learn"] = self._learn_outputs(now, outside_now)
         data.update(self._measure(x, raw_slots, _num(hass, self.price_entity), now))
         data["legionella_plan"] = self._legionella_plan(raw_slots, now)
