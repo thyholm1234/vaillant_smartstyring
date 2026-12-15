@@ -16,9 +16,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import derived as drv
-from . import logic, metrics, schedule
+from . import learning, logic, metrics, schedule
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
-                    CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_TOMORROW, CONF_WEATHER,
+                    CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_TOMORROW,
+                    CONF_WEATHER,
                     DOMAIN, INTEGRATORS, LOCAL_SELECTS, NUMBERS, PARAM_LIMITS, PERIODS, RAW, STR_RAW,
                     SWITCHES, TEXTS, TIMES, WINDOWS)
 from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
@@ -55,6 +56,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.rad_power: str = c.get(CONF_RAD_POWER) or ""
         self.install_date: str = c.get(CONF_INSTALL) or ""
         self.do_poll: bool = c.get(CONF_POLL, True)
+        self.room_sensor: str = c.get(CONF_ROOM_SENSOR) or ""
         # indstillinger (genskabes af number/switch/time-entiteter via RestoreEntity)
         self.p: dict[str, float] = {k: d for k, _n, _a, _b, _s, _u, d in NUMBERS}
         self.sw: dict[str, bool] = {k: d for k, _n, d in SWITCHES}
@@ -66,6 +68,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.last_charged: datetime | None = None
         self.forecast_min: float | None = None
         self.forecast_temps: list[tuple[datetime, float]] = []
+        # (tid, temp °C, vind m/s, skydække %)
+        self.forecast_wx: list[tuple[datetime, float, float | None, float | None]] = []
+        # selvlæring
+        self.cop_learner = learning.CopLearner()
+        self.demand = learning.DemandLearner()
+        self._hour = learning.HourAccumulator()
+        self._learn_ts: float | None = None
+        self._prev_room: tuple[int, float] | None = None
         self._forecast_at: datetime | None = None
         self._state: str | None = None
         self._state_since: datetime = dt_util.utcnow()
@@ -126,6 +136,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.pump_card = {int(k): float(v) for k, v in (sv.get("pump_card") or {}).items()}
         self.scop_start = sv.get("scop_start", {})
         self.curve_last = sv.get("curve_last", 0.0)
+        self.cop_learner.load(sv.get("cop_learner") or {})
+        self.demand.load(sv.get("demand") or {})
         for grp, objs in (("integrators", self.integrators), ("periods", self.periods)):
             for k, o in objs.items():
                 if k in sv.get(grp, {}):
@@ -168,6 +180,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "curve_at": iso(self.curve_at), "curve_last": self.curve_last,
             "leg_last": iso(self.leg_last), "leg_attempt": iso(self.leg_attempt),
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
+            "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(),
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
             "windows": {k: w.dump() for k, w in self.windows.items()},
@@ -204,6 +217,108 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     out.append(sl)
         return out
 
+    # ---- selvlæring -------------------------------------------------------------------
+    def _wx_now(self, now: datetime) -> tuple[float, float | None]:
+        """(vind m/s, skydække %) lige nu: vejr-entitetens attributter, ellers nærmeste prognosetime."""
+        st = self.hass.states.get(self.weather_entity) if self.weather_entity else None
+        wind = cloud = None
+        if st is not None:
+            wind = learning.wind_ms(st.attributes.get("wind_speed"), st.attributes.get("wind_speed_unit"))
+            cloud = st.attributes.get("cloud_coverage")
+            if cloud is None:
+                cloud = learning.CONDITION_CLOUD.get(st.state)
+        if self.forecast_wx and (wind is None or cloud is None):
+            near = min(self.forecast_wx, key=lambda w: abs((w[0] - now).total_seconds()))
+            wind = near[2] if wind is None else wind
+            cloud = near[3] if cloud is None else cloud
+        return (wind if wind is not None else 0.0), (float(cloud) if cloud is not None else None)
+
+    def _tin_set(self, now: datetime) -> float:
+        return self.p["rum_nat_basis"] if (now.hour < 6 or now.hour >= 22) else self.p["rum_dag_basis"]
+
+    def _room_measured(self) -> float | None:
+        if self.room_sensor:
+            return _num(self.hass, self.room_sensor)
+        return _num(self.hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None
+
+    def _effective(self, t_in: float, t_out: float, wind: float, cloud: float | None, when: datetime) -> float:
+        """Udetemperatur korrigeret for sol og vind (vægtet efter hvor sikker modellen er)."""
+        sun = learning.solar_index(
+            learning.solar_elevation(self.hass.config.latitude, self.hass.config.longitude, when), cloud)
+        eff = self.demand.effective_outdoor(t_in, t_out, wind, sun)
+        return t_out + self.demand.confidence() * (eff - t_out)
+
+    def _learn(self, x: dict, b: dict, now: datetime, outside: float | None, room: float | None) -> None:
+        ts = now.timestamp()
+        dt_s = ts - self._learn_ts if self._learn_ts else 0.0
+        self._learn_ts = ts
+        # COP: faktisk varme/el mod model ved faktisk udetemp. og fremløb
+        t_air = x.get("airinlet") if x.get("airinlet") is not None else outside
+        tf = x.get("flowtemp")
+        if b["kompressor"] and t_air is not None and tf is not None:
+            self.cop_learner.observe(dt_s, x.get("power"), b["varmeeffekt"], t_air, tf, logic.cop_at(t_air, tf))
+        # Varmebehov: timemiddel af rumvarme, vejr og indetemperatur
+        wind, cloud = self._wx_now(now)
+        sun = learning.solar_index(
+            learning.solar_elevation(self.hass.config.latitude, self.hass.config.longitude, now), cloud)
+        status = x.get("status") or ""
+        hwc = 1.0 if (b["kompressor"] and not status.startswith("heat_")) else 0.0
+        prev_key = self._hour.hour
+        done = self._hour.add(str(int(ts // 3600)), dt_s, {
+            "q": b["varmeeffekt_rum"], "to": outside, "w": wind, "s": sun, "hwc": hwc,
+            "tin": room if room is not None else self._tin_set(now), "room": room})
+        if not done or prev_key is None:
+            return
+        idx = int(prev_key)
+        droom = 0.0
+        if done.get("room") is not None:
+            if self._prev_room and self._prev_room[0] == idx - 1:
+                droom = done["room"] - self._prev_room[1]
+            self._prev_room = (idx, done["room"])
+        else:
+            self._prev_room = None
+        if done.get("hwc", 0) > 0.15 or "to" not in done or "q" not in done:
+            return  # timen er forurenet af varmt vand
+        self.demand.observe(done["q"], done["tin"], done["to"], done["w"], done["s"], droom, done["coverage"])
+
+    def _learn_outputs(self, now: datetime, outside: float | None) -> dict[str, Any]:
+        th = self.demand.theta()
+        wind, cloud = self._wx_now(now)
+        tin = self._tin_set(now)
+        eff = self._effective(tin, outside, wind, cloud, now) if outside is not None else None
+        sun_now = learning.solar_index(
+            learning.solar_elevation(self.hass.config.latitude, self.hass.config.longitude, now), cloud)
+        need_now = self.demand.predict(tin, outside, wind, sun_now) if outside is not None else None
+        need24 = None
+        fut = [w for w in self.forecast_wx if now <= w[0] < now + timedelta(hours=24)]
+        if len(fut) >= 12:
+            tot = 0.0
+            for t, temp, w, c in fut:
+                s = learning.solar_index(learning.solar_elevation(
+                    self.hass.config.latitude, self.hass.config.longitude, t), c)
+                tot += self.demand.predict(self._tin_set(t), temp, w or 0.0, s)
+            need24 = round(tot * 24 / len(fut), 1)
+        return {
+            "cop_faktor": round(self.cop_learner.global_ratio(), 3),
+            "cop_tillid": self.cop_learner.confidence(),
+            "cop_kwh": round(self.cop_learner.kwh, 1),
+            "cop_bins": len(self.cop_learner.bins),
+            "varmetab_wk": round(th[0] * 1000),
+            "vind_koef": round(th[1] * 1000, 2),
+            "sol_koef": round(th[2], 2),
+            "kapacitet": round(th[3], 1),
+            "behov_nu_kw": round(need_now, 2) if need_now is not None else None,
+            "behov_24t_kwh": need24,
+            "effektiv_ude": round(eff, 1) if eff is not None else None,
+            "model_fejl_kw": round(self.demand.err, 2) if self.demand.err is not None else None,
+            "model_tillid": self.demand.confidence(),
+            "timer_laert": round(self.demand.n),
+        }
+
+    def _cop_fn(self):
+        model = logic.cop_at
+        return lambda to, tf: self.cop_learner.cop(to, tf, model)
+
     def _room_flow_fn(self):
         p = self.p
         fmin = _num(self.hass, self.raw_entity("hc1min"), 25) or 25
@@ -213,7 +328,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _heat_slots(self, slots, now, outside, flow_fn, p):
         """Elpriser omregnet til varmepris via forventet COP pr. kvarter (prognose + varmekurve)."""
         temps = self.forecast_temps or ([(now, outside)] if outside is not None else [])
-        return logic.heat_adjust(slots, temps, now, flow_fn, p["cop_vaegt"] / 100)
+        return logic.heat_adjust(slots, temps, now, flow_fn, p["cop_vaegt"] / 100, cop_fn=self._cop_fn())
 
     def _raw(self) -> dict[str, Any]:
         x: dict[str, Any] = {}
@@ -241,12 +356,19 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             temps = [f["temperature"] for f in fc if f.get("temperature") is not None]
             if temps:
                 self.forecast_min = min(temps)
-            series = []
+            wst = self.hass.states.get(self.weather_entity)
+            unit = wst.attributes.get("wind_speed_unit") if wst else None
+            series, wx = [], []
             for f in full:
                 t, v = dt_util.parse_datetime(str(f.get("datetime"))), f.get("temperature")
                 if t is not None and v is not None:
                     series.append((t, float(v)))
-            self.forecast_temps = series
+                    cloud = f.get("cloud_coverage")
+                    if cloud is None:
+                        cloud = learning.CONDITION_CLOUD.get(f.get("condition"))
+                    wx.append((t, float(v), learning.wind_ms(f.get("wind_speed"), unit),
+                               float(cloud) if cloud is not None else None))
+            self.forecast_temps, self.forecast_wx = series, wx
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Vejrprognose kunne ikke hentes: %s", err)
 
@@ -283,10 +405,18 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             power=_num(hass, self.e("currentconsumedpower", True), 0) or 0, p=p)
         self._prot = prot
 
+        wind_now, cloud_now = self._wx_now(now)
+        tin_now = self._tin_set(now)
+        eff_now = (self._effective(tin_now, outside_b, wind_now, cloud_now, now)
+                   if outside_b is not None else None)
+        eff_fc = None
+        horizon = [w for w in self.forecast_wx[: int(p["vejr_horisont"])]]
+        if horizon:
+            eff_fc = min(self._effective(self._tin_set(t), temp, w or 0.0, c, t) for t, temp, w, c in horizon)
         paused = self.pause_until is not None and self.pause_until > now
         wanted = logic.wanted_state(
             level=level, prot=prot, ude=self.sw["ude"], smart=self.sw["smart_prisstyring"], paused=paused,
-            outside=outside_b, forecast_min=self.forecast_min, next_dear=nd[0] if nd else None,
+            outside=eff_now, forecast_min=eff_fc if eff_fc is not None else self.forecast_min, next_dear=nd[0] if nd else None,
             forvarm_ratio=ratio, now=now, p=p, price_forvarm=self.sw["prisforvarmning"],
             weather_forvarm=self.sw["vejr_forvarmning"])
         age = (dt_util.utcnow() - self._state_since).total_seconds()
@@ -321,6 +451,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
         x = self._raw()
+        self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured())
+        data["learn"] = self._learn_outputs(now, outside_now)
         data.update(self._measure(x, raw_slots, _num(hass, self.price_entity), now))
         data["legionella_plan"] = self._legionella_plan(raw_slots, now)
         await self._small_automations(x, now, ebus_ok, data)
@@ -653,6 +785,13 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_reload_schedules(self) -> None:
         await self.async_poll([f"{{c}}/{p}_{d}" for p in ("Z1Timer", "HwcTimer", "CcTimer", "NoiseReductionTimer", "TariffTimer")
                                for d in schedule.DAYS_EN])
+
+    # ---- selvlæring ---------------------------------------------------------------------
+    async def async_learning_reset(self) -> None:
+        self.cop_learner, self.demand = learning.CopLearner(), learning.DemandLearner()
+        self._hour, self._prev_room = learning.HourAccumulator(), None
+        await self._save()
+        await self.async_refresh()
 
     # ---- SCOP -------------------------------------------------------------------------
     async def async_scop_reset(self) -> None:

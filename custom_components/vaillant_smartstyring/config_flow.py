@@ -6,7 +6,7 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFl
 
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_MQTT_PREFIX, CONF_PRICE,
                     CONF_TOMORROW, CONF_WEATHER, DEFAULTS, DOMAIN, CONF_FORECAST, CONF_INSTALL,
-                    CONF_POLL, CONF_RAD_POWER, CONF_RAD_SWITCH)
+                    CONF_POLL, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR)
 
 
 def _schema(d: dict) -> vol.Schema:
@@ -21,6 +21,7 @@ def _schema(d: dict) -> vol.Schema:
         vol.Optional(CONF_RAD_SWITCH, default=d[CONF_RAD_SWITCH]): str,
         vol.Optional(CONF_RAD_POWER, default=d[CONF_RAD_POWER]): str,
         vol.Optional(CONF_INSTALL, default=d[CONF_INSTALL]): str,
+        vol.Optional(CONF_ROOM_SENSOR, default=d[CONF_ROOM_SENSOR]): str,
         vol.Required(CONF_POLL, default=d[CONF_POLL]): bool,
     })
 

@@ -42,3 +42,5 @@ reload_schedules:
   name: Genindlæs alle tidsplaner
 scop_reset:
   name: Nulstil målt SCOP
+learning_reset:
+  name: Nulstil selvlæring (COP og varmebehov)

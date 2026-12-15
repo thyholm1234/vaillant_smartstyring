@@ -66,19 +66,20 @@ def temp_at(temps: list[tuple[datetime, float]], t: datetime) -> float | None:
 
 
 def heat_adjust(slots: list[Slot], temps: list[tuple[datetime, float]], now: datetime,
-                flow_fn, weight: float = 1.0) -> list[Slot]:
+                flow_fn, weight: float = 1.0, cop_fn=None) -> list[Slot]:
     """Omregn elpris til varmepris (pr. kWh varme, skaleret til gennemsnits-COP).
 
     ``flow_fn(t_out)`` giver fremløbstemperaturen ved udetemperaturen. En time med COP 4 og en
     med COP 3 til samme elpris har så 33 % forskel i pris. Priser ≤ 0 røres ikke (der er
     intet at vinde ved at "dividere" en negativ pris). ``weight`` 0..1 skalerer effekten.
+    ``cop_fn(t_out, t_flow)`` kan erstatte typeskilts-modellen med den lærte COP.
     """
     if not slots or not temps or weight <= 0:
         return list(slots)
     cops = []
     for s in slots:
         t_out = temp_at(temps, s.start + (s.end - s.start) / 2)
-        cops.append(cop_at(t_out, flow_fn(t_out)))
+        cops.append((cop_fn or cop_at)(t_out, flow_fn(t_out)))
     near = [c for s, c in zip(slots, cops) if abs((s.start - now).total_seconds()) <= 12 * 3600]
     pool = near or cops
     ref = sum(pool) / len(pool)

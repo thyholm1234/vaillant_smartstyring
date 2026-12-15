@@ -15,6 +15,7 @@
           "radiator_switch": "Kontakt til radiatorpumpe (valgfri)",
           "radiator_power": "Effektmåler på radiatorpumpe (valgfri)",
           "install_date": "Installationsdato ÅÅÅÅ-MM-DD (valgfri, til SCOP)",
+          "room_sensor": "Room temperature sensor (optional, improves heat-demand learning)",
           "poll_ebusd": "Lad integrationen bede ebusd læse værdier"
         }
       }
@@ -42,6 +43,7 @@
           "radiator_switch": "Kontakt til radiatorpumpe (valgfri)",
           "radiator_power": "Effektmåler på radiatorpumpe (valgfri)",
           "install_date": "Installationsdato ÅÅÅÅ-MM-DD (valgfri, til SCOP)",
+          "room_sensor": "Room temperature sensor (optional, improves heat-demand learning)",
           "poll_ebusd": "Lad integrationen bede ebusd læse værdier"
         }
       }

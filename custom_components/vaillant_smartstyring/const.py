@@ -15,6 +15,7 @@ CONF_RAD_SWITCH = "radiator_switch"
 CONF_RAD_POWER = "radiator_power"
 CONF_INSTALL = "install_date"
 CONF_POLL = "poll_ebusd"
+CONF_ROOM_SENSOR = "room_sensor"
 
 DEFAULTS = {
     CONF_MQTT_PREFIX: "ebusd",
@@ -28,6 +29,7 @@ DEFAULTS = {
     CONF_RAD_POWER: "",
     CONF_INSTALL: "",
     CONF_POLL: True,
+    CONF_ROOM_SENSOR: "",
 }
 
 # key, navn, min, max, step, enhed, standard  (nøgle = tidligere input_number.vp_<key>)

@@ -10,7 +10,7 @@ from .const import DOMAIN, PLATFORMS
 
 SERVICES = ("pause", "resume", "quick_veto", "stop_special_modes", "hot_water_now", "week_copy", "poll_all",
             "parameter_load", "parameter_write", "schedule_load", "schedule_save", "week_load", "week_save",
-            "reload_schedules", "scop_reset")
+            "reload_schedules", "scop_reset", "learning_reset")
 from .coordinator import VaillantCoordinator
 
 
@@ -65,7 +65,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         for name, m in (("parameter_load", "async_parameter_load"), ("parameter_write", "async_parameter_write"),
                         ("schedule_load", "async_tp_load"), ("schedule_save", "async_tp_save"),
                         ("week_load", "async_week_load"), ("week_save", "async_week_save"),
-                        ("reload_schedules", "async_reload_schedules"), ("scop_reset", "async_scop_reset")):
+                        ("reload_schedules", "async_reload_schedules"), ("scop_reset", "async_scop_reset"),
+                        ("learning_reset", "async_learning_reset")):
             reg(DOMAIN, name, background(m))
     return True
 

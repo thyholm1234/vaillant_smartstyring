@@ -22,6 +22,12 @@ Elprisen alene afgør ikke, hvornår der er billigst varme. Før prisniveau, for
 COP i kvarteret beregnes af en Carnot-model kalibreret til typeskiltet (4,1 ved A7/W45) med afrimningstab, ud fra **prognosens udetemperatur** (kræver en `weather`-entitet; ellers bruges aktuel udetemp, og prisen er uændret) og **fremløbstemperaturen efter varmekurven** (`hc1min`/`hc1max`). Varmt vand og legionella bruger deres egne (højere) temperaturer. En kold nat med 10 % billigere el taber derfor til en mild eftermiddag. Negative priser røres ikke.
 `VP COP-vægt i prisstyring` (0–100 %, standard 100) skalerer effekten; 0 giver ren elpris som før.
 
+## Selvlæring
+Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever genstart; nulstil med `learning_reset`):
+- **COP:** måler varme/el pr. bin (udetemp 2 K × fremløb 5 K) og korrigerer Carnot-modellen. Få data trækker mod typeskiltet, mere data mod målingerne (Bayesiansk indsnævring, langsom glemsel).
+- **Varmebehov:** timemiddel af rumvarme mod ΔT, **vind** og **sol** (solhøjde beregnes ud fra HA-lokation, skydække fra vejrprognosen): `Q = a·ΔT + b·vind·ΔT − c·sol + C·dT_rum/dt`. Giver sensorerne *effektiv udetemperatur* og *varmebehov næste 24 t*, som bruges til vejr-forvarmning. Angiv en **rumtemperatur-sensor** i opsætningen, så lærer den også husets varmekapacitet.
+- Sensorer `VP læring …` viser hvad den har lært og hvor sikker den er. Timer med varmt vand springes over.
+
 ## Forudsætninger
 - Home Assistant med **MQTT** og **ebusd** (MQTT-integration slået til), så sensorer som `sensor.heating_ebusd_hmu_flowtemp` og `sensor.heating_ebusd_700_z1daytemp` findes. Skrivning sker på `ebusd/<kreds>/<parameter>/set`.
 - En elpris-sensor med `prices`-attribut (`start`, `end`, `price`) for nu og i morgen.
@@ -52,7 +58,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 31 tests: ren logik + integration i HA-kerne
+pytest            # 47 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens
