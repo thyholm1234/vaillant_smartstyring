@@ -20,6 +20,45 @@ def day(prices_by_hour):
             s.append(L.Slot(a, a + timedelta(minutes=15), pr))
     return s
 
+class CopTests(unittest.TestCase):
+    def test_cop_falls_with_cold_and_high_flow(self):
+        self.assertAlmostEqual(L.cop_at(7, 45), 4.1 * 0.96 / 0.96, delta=0.2)
+        self.assertGreater(L.cop_at(10, 35), L.cop_at(-5, 35))
+        self.assertGreater(L.cop_at(7, 35), L.cop_at(7, 55))
+
+    def test_flow_curve(self):
+        self.assertEqual(L.flow_temp_for(15.5, 25, 55, 15.5), 25)
+        self.assertEqual(L.flow_temp_for(-12, 25, 55, 15.5), 55)
+        self.assertEqual(L.flow_temp_for(-30, 25, 55, 15.5), 55)
+
+    def test_heat_adjust_prefers_warm_hours_at_equal_price(self):
+        s = day([1.0] * 24)
+        temps = [(NOW - timedelta(hours=12) + timedelta(hours=h), -5.0 if h < 12 else 8.0) for h in range(25)]
+        a = L.heat_adjust(s, temps, NOW, lambda t: L.flow_temp_for(t, 25, 55, 15.5))
+        self.assertGreater(a[0].price, a[-1].price)       # koldt = dyrere varme
+        self.assertEqual(L.price_level(a, NOW, P), "billig")  # NOW er i den varme halvdel
+
+    def test_cold_cheap_vs_warm_pricier(self):
+        # 10 % billigere el i kulden opvejes ikke af COP-tabet
+        s = [L.Slot(NOW, NOW + timedelta(minutes=15), 0.90), L.Slot(NOW + timedelta(minutes=15), NOW + timedelta(minutes=30), 1.00)]
+        temps = [(NOW, -8.0), (NOW + timedelta(minutes=30), 10.0)]
+        a = L.heat_adjust(s, temps, NOW, lambda t: 45.0)
+        self.assertGreater(a[0].price, a[1].price)
+
+    def test_negative_price_untouched_and_weight_zero(self):
+        s = [L.Slot(NOW, NOW + timedelta(minutes=15), -0.5)]
+        self.assertEqual(L.heat_adjust(s, [(NOW, -5.0)], NOW, lambda t: 45.0)[0].price, -0.5)
+        s = day([1.0] * 4)
+        self.assertEqual(L.heat_adjust(s, [(NOW, -5.0)], NOW, lambda t: 45.0, 0), s)
+
+    def test_cheapest_block_contiguous(self):
+        a = L.Slot(NOW, NOW + timedelta(minutes=15), 0.1)
+        b = L.Slot(NOW + timedelta(hours=3), NOW + timedelta(hours=3, minutes=15), 0.1)
+        c = L.Slot(NOW + timedelta(minutes=15), NOW + timedelta(minutes=30), 1.0)
+        d = L.Slot(NOW + timedelta(minutes=30), NOW + timedelta(minutes=45), 1.0)
+        self.assertEqual(L.cheapest_block([a, b, c, d], NOW, 0.5), NOW)  # ikke a+b (hul)
+
+
 class T(unittest.TestCase):
     def test_levels(self):
         # NOW (idx 48) ligger i en billig blok på 6 t

@@ -20,6 +20,80 @@ class Slot:
 
 
 # --------------------------------------------------------------------------
+# COP-model og varmepris
+# --------------------------------------------------------------------------
+# Kalibreret til typeskiltet: COP 4,1 ved A7/W45 (se derived.forventet_cop_ude).
+COP_K = 4.1 / ((45 + 273.15) / (45 - 7))
+
+
+def cop_at(t_out: float, t_flow: float) -> float:
+    """Forventet COP ved udetemperatur ``t_out`` og fremløbstemperatur ``t_flow`` (Carnot × virkningsgrad).
+
+    Afrimning koster op til ~4 % omkring 0-5 °C (samme model som SCOP-beregningen).
+    """
+    carnot = (t_flow + 273.15) / max(t_flow - t_out, 5)
+    if -3 <= t_out <= 5:
+        defrost = 0.04
+    elif -10 < t_out < -3:
+        defrost = 0.04 * (t_out + 10) / 7
+    elif 5 < t_out < 9:
+        defrost = 0.04 * (9 - t_out) / 4
+    else:
+        defrost = 0.0
+    return min(8.0, max(1.0, COP_K * carnot * (1 - defrost)))
+
+
+def flow_temp_for(t_out: float, fmin: float, fmax: float, balance: float, design: float = -12.0) -> float:
+    """Fremløbstemperatur efter varmekurve: fmin ved balancetemperatur, fmax ved dimensionerende udetemp."""
+    if balance <= design:
+        return fmax
+    frac = (balance - t_out) / (balance - design)
+    return fmin + (fmax - fmin) * min(max(frac, 0.0), 1.0)
+
+
+def temp_at(temps: list[tuple[datetime, float]], t: datetime) -> float | None:
+    """Lineært interpoleret prognosetemperatur (klemt til yderpunkterne)."""
+    if not temps:
+        return None
+    temps = sorted(temps, key=lambda x: x[0])
+    if t <= temps[0][0]:
+        return temps[0][1]
+    for (t0, v0), (t1, v1) in zip(temps, temps[1:]):
+        if t0 <= t <= t1:
+            span = (t1 - t0).total_seconds()
+            return v0 if span <= 0 else v0 + (v1 - v0) * (t - t0).total_seconds() / span
+    return temps[-1][1]
+
+
+def heat_adjust(slots: list[Slot], temps: list[tuple[datetime, float]], now: datetime,
+                flow_fn, weight: float = 1.0) -> list[Slot]:
+    """Omregn elpris til varmepris (pr. kWh varme, skaleret til gennemsnits-COP).
+
+    ``flow_fn(t_out)`` giver fremløbstemperaturen ved udetemperaturen. En time med COP 4 og en
+    med COP 3 til samme elpris har så 33 % forskel i pris. Priser ≤ 0 røres ikke (der er
+    intet at vinde ved at "dividere" en negativ pris). ``weight`` 0..1 skalerer effekten.
+    """
+    if not slots or not temps or weight <= 0:
+        return list(slots)
+    cops = []
+    for s in slots:
+        t_out = temp_at(temps, s.start + (s.end - s.start) / 2)
+        cops.append(cop_at(t_out, flow_fn(t_out)))
+    near = [c for s, c in zip(slots, cops) if abs((s.start - now).total_seconds()) <= 12 * 3600]
+    pool = near or cops
+    ref = sum(pool) / len(pool)
+    return [Slot(s.start, s.end, s.price * (ref / c) ** weight if s.price > 0 else s.price)
+            for s, c in zip(slots, cops)]
+
+
+def price_now(slots: list[Slot], now: datetime) -> float | None:
+    for s in slots:
+        if s.start <= now < s.end:
+            return s.price
+    return None
+
+
+# --------------------------------------------------------------------------
 # Prisniveauer
 # --------------------------------------------------------------------------
 def _window(slots: list[Slot], now: datetime) -> tuple[list[Slot], int]:
@@ -93,11 +167,13 @@ def next_expensive(slots: list[Slot], now: datetime, p: dict) -> tuple[datetime,
 
 
 def cheapest_block(slots: list[Slot], now: datetime, hours: float) -> datetime | None:
-    k = int(hours * 4)
+    k = max(int(hours * 4), 1)
     f = [s for s in sorted(slots, key=lambda x: x.start)
          if s.end > now and s.start < now + timedelta(hours=24)]
-    best, bi = 999.0, -1
+    best, bi = float("inf"), -1
     for i in range(0, len(f) - k + 1):
+        if any(f[j + 1].start != f[j].end for j in range(i, i + k - 1)):
+            continue  # blokken skal være sammenhængende
         a = sum(s.price for s in f[i : i + k]) / k
         if a < best:
             best, bi = a, i

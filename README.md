@@ -8,7 +8,7 @@ Elprisen hentes fra en sensor med en `prices`-attribut (kvartpriser). Testet med
 ## Funktioner
 | Område | Hvad den gør |
 |---|---|
-| **Prisstyring** | Prisniveau (billig/normal/dyr) fra kvartpriser, forvarmning før dyr periode og ved temperaturfald (vejrprognose), minimumstid i hver tilstand, beskyttelse (failsafe, bagud, kulde, høj last). Skriver måltemperaturer (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`) til VRC700 – kun ved ændring. |
+| **Prisstyring** | Prisniveau (billig/normal/dyr) fra kvartpriser **omregnet til varmepris** (elpris ÷ forventet COP pr. kvarter, se nedenfor), forvarmning før dyr periode og ved temperaturfald (vejrprognose), minimumstid i hver tilstand, beskyttelse (failsafe, bagud, kulde, høj last). Skriver måltemperaturer (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`) til VRC700 – kun ved ændring. |
 | **Varmt vand** | Plan efter to frister (billigste opvarmningsblok), eller engangsladning i billigste blok. **Legionella** efter pris i et vindue omkring et fast interval, med nødfrist og besked ved fejl. |
 | **Tidsprogrammer** | Redigér Z1Timer / HwcTimer / NoiseReductionTimer pr. dag (3 perioder) eller som uge-tekst (`06:00-16:00, 22:00-24:00`), kopiér mandag til hverdage/alle, genindlæs alle. Validerer overlap og 10-min-opløsning. |
 | **Driftsform** | Valg for rum/vand/global driftsform, sænkningsdrift, rumtemp-modulering, adaptiv varmekurve og særfunktion følger VRC700 direkte begge veje. |
@@ -16,6 +16,11 @@ Elprisen hentes fra en sensor med en `prices`-attribut (kvartpriser). Testet med
 | **Målinger** | El/varme (integreret fra effekt), dag/måned/år-tællere, 24 t-vinduer, COP, SCOP (målt siden nulstilling + beregnet efter bin-metoden), besparelse vs. dagsgennemsnit, varmepris, ΔT, flow-mål og anbefalet pumpe-% (lærer flow pr. pumpe-% løbende), varmetab pr. grad, kompressorstart-statistik, varmekurve-log. |
 | **Sikkerhed** | Advarsel når elpatronen kører. Valgfrit: sluk radiatorpumpe (smart-stik) mens udedelen laver varmt vand, med flere sikringer. |
 | **eBUS-poll** | Beder ebusd læse værdier (1/5/15/60 min). Kan slås fra. |
+
+## COP-baseret prisstyring
+Elprisen alene afgør ikke, hvornår der er billigst varme. Før prisniveau, forvarmning, varmtvandsblok og legionella vælges, omregnes hvert kvarters elpris til en **varmepris**: `elpris × (gns. COP / COP i kvarteret)`.
+COP i kvarteret beregnes af en Carnot-model kalibreret til typeskiltet (4,1 ved A7/W45) med afrimningstab, ud fra **prognosens udetemperatur** (kræver en `weather`-entitet; ellers bruges aktuel udetemp, og prisen er uændret) og **fremløbstemperaturen efter varmekurven** (`hc1min`/`hc1max`). Varmt vand og legionella bruger deres egne (højere) temperaturer. En kold nat med 10 % billigere el taber derfor til en mild eftermiddag. Negative priser røres ikke.
+`VP COP-vægt i prisstyring` (0–100 %, standard 100) skalerer effekten; 0 giver ren elpris som før.
 
 ## Forudsætninger
 - Home Assistant med **MQTT** og **ebusd** (MQTT-integration slået til), så sensorer som `sensor.heating_ebusd_hmu_flowtemp` og `sensor.heating_ebusd_700_z1daytemp` findes. Skrivning sker på `ebusd/<kreds>/<parameter>/set`.
@@ -47,7 +52,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 25 tests: ren logik + integration i HA-kerne
+pytest            # 31 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens

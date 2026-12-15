@@ -43,6 +43,7 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("dyreste_andel", "VP dyreste andel", 5, 50, 5, "%", 25),
     ("pris_altid_billig", "VP pris altid billig", -1, 5, 0.05, "kr/kWh", -1),
     ("pris_altid_dyr", "VP pris altid dyr", 0, 10, 0.05, "kr/kWh", 10),
+    ("cop_vaegt", "VP COP-vægt i prisstyring", 0, 100, 5, "%", 100),
     ("min_varighed", "VP min varighed", 15, 180, 15, "min", 30),
     ("min_rumtemp", "VP min rumtemp", 14, 24, 0.5, "°C", 19),
     ("max_rumtemp", "VP max rumtemp", 19, 28, 0.5, "°C", 24),

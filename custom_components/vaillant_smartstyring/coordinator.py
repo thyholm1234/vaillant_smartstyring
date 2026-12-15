@@ -65,6 +65,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.lock_until: datetime | None = None
         self.last_charged: datetime | None = None
         self.forecast_min: float | None = None
+        self.forecast_temps: list[tuple[datetime, float]] = []
         self._forecast_at: datetime | None = None
         self._state: str | None = None
         self._state_since: datetime = dt_util.utcnow()
@@ -203,6 +204,17 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     out.append(sl)
         return out
 
+    def _room_flow_fn(self):
+        p = self.p
+        fmin = _num(self.hass, self.raw_entity("hc1min"), 25) or 25
+        fmax = _num(self.hass, self.raw_entity("hc1max"), 55) or 55
+        return lambda t: logic.flow_temp_for(t, fmin, fmax, p["balancetemperatur"])
+
+    def _heat_slots(self, slots, now, outside, flow_fn, p):
+        """Elpriser omregnet til varmepris via forventet COP pr. kvarter (prognose + varmekurve)."""
+        temps = self.forecast_temps or ([(now, outside)] if outside is not None else [])
+        return logic.heat_adjust(slots, temps, now, flow_fn, p["cop_vaegt"] / 100)
+
     def _raw(self) -> dict[str, Any]:
         x: dict[str, Any] = {}
         for k in RAW:
@@ -224,10 +236,17 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             resp = await self.hass.services.async_call(
                 "weather", "get_forecasts", {"type": "hourly"},
                 target={"entity_id": self.weather_entity}, blocking=True, return_response=True)
-            fc = resp[self.weather_entity]["forecast"][: int(self.p["vejr_horisont"])]
+            full = resp[self.weather_entity]["forecast"]
+            fc = full[: int(self.p["vejr_horisont"])]
             temps = [f["temperature"] for f in fc if f.get("temperature") is not None]
             if temps:
                 self.forecast_min = min(temps)
+            series = []
+            for f in full:
+                t, v = dt_util.parse_datetime(str(f.get("datetime"))), f.get("temperature")
+                if t is not None and v is not None:
+                    series.append((t, float(v)))
+            self.forecast_temps = series
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Vejrprognose kunne ikke hentes: %s", err)
 
@@ -238,13 +257,19 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _compute(self) -> dict[str, Any]:
         hass, p, now = self.hass, self.p, dt_util.now()
         await self._refresh_forecast()
-        slots = self._slots()
+        raw_slots = self._slots()
         cur_price = _num(hass, self.price_entity)
         ebus_ok = (st := hass.states.get(self.signal_entity)) is not None and st.state == "on"
         outside = _num(hass, self.e("displayedoutsidetemp"))
         outside_b = _num(hass, f"sensor.{self.ep}_broadcast_outsidetemp", outside)
         room = _num(hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None
         status = (hass.states.get(self.e("rundatastatuscode", True)) or _Dummy).state or ""
+
+        outside_now = _num(hass, self.e("displayedoutsidetemp"))
+        slots = self._heat_slots(raw_slots, now, outside_now, self._room_flow_fn(), p)
+        dhw_slots = self._heat_slots(raw_slots, now, outside_now, lambda _t: p["varmt_vand_basis"] + 5, p)
+        heat_now = logic.price_now(slots, now)
+        cur_price = heat_now if heat_now is not None else cur_price
 
         level = logic.price_level(slots, now, p)
         rank = logic.price_rank(slots, now, cur_price)
@@ -278,8 +303,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for key, tk in (("vand_frist_1", "vand_frist_1_temp"), ("vand_frist_2", "vand_frist_2_temp")):
             hh, mm = (int(x) for x in self.times[key].split(":")[:2])
             deadlines.append((hh, mm, p[tk]))
-        plan = logic.water_plan(slots, now, _num(hass, self.e("hwcstoragetemp"), 45) or 45, deadlines, p)
-        block_start = logic.cheapest_block(slots, now, p["vand_blok_timer"])
+        plan = logic.water_plan(dhw_slots, now, _num(hass, self.e("hwcstoragetemp"), 45) or 45, deadlines, p)
+        block_start = logic.cheapest_block(dhw_slots, now, p["vand_blok_timer"])
 
         left = int(p["min_tid_i_tilstand"] - age / 60)
         data = {
@@ -296,8 +321,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
         x = self._raw()
-        data.update(self._measure(x, slots, cur_price, now))
-        data["legionella_plan"] = self._legionella_plan(slots, now)
+        data.update(self._measure(x, raw_slots, _num(hass, self.price_entity), now))
+        data["legionella_plan"] = self._legionella_plan(raw_slots, now)
         await self._small_automations(x, now, ebus_ok, data)
 
         if ebus_ok:
@@ -356,8 +381,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---- legionella ----------------------------------------------------------------
     def _legionella_plan(self, slots: list[logic.Slot], now: datetime) -> datetime | None:
         tom = self.hass.states.get(self.tomorrow_entity)
+        p, out = self.p, _num(self.hass, self.e("displayedoutsidetemp"))
+        lf = lambda _t: p["legionella_temp"]  # noqa: E731
+        adj = lambda s: self._heat_slots(s, now, out, lf, p)  # noqa: E731
         return logic.legionella_plan(
-            self._slots_of(self.price_entity), self._slots_of(self.tomorrow_entity), self._slots_of(self.forecast_entity),
+            adj(self._slots_of(self.price_entity)), adj(self._slots_of(self.tomorrow_entity)), adj(self._slots_of(self.forecast_entity)),
             tom is not None and tom.state == "on", now, self.leg_last, self.p, enabled=self.sw["legionella"])
 
     def _legionella_start(self, plan: datetime | None, state: str, now: datetime) -> None:
