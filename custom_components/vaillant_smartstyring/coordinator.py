@@ -337,7 +337,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         t = p["varmt_vand_basis"] + 2
         return {"vand_afkoling": round(self.tank.loss(p["vand_afkoling"], t), 3),
                 "vand_opvarmning": round(self.tank.rate(p["vand_opvarmning"], p["vand_afkoling"]), 2),
-                "vand_kwh_pr_k": round(self.tank.kwh_per_k(p["vand_kwh_pr_k"]), 3)}
+                "vand_kwh_pr_k": round(self.tank.kwh_per_k(p["vand_kwh_pr_k"], p["vand_opvarmning"], p["vand_afkoling"]), 3)}
 
     def _plan_params(self) -> dict:
         p = self.p

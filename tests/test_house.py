@@ -115,15 +115,18 @@ class TankTests(unittest.TestCase):
         t = self._run()
         self.assertAlmostEqual(t.k(0.4), 0.012, delta=0.003)
         self.assertAlmostEqual(t.loss(0.4, 48.0), 0.012 * 30, delta=0.1)
-        self.assertAlmostEqual(t.rate(8.5, 0.4), 9.0, delta=1.5)
-        self.assertAlmostEqual(t.kwh_per_k(0.65), 0.5, delta=0.1)
+        self.assertAlmostEqual(t.rate(8.5, 0.4), 9.0, delta=2.0)
+        self.assertAlmostEqual(t.kwh_per_k(0.65, 8.5, 0.4), 0.5, delta=0.12)
+        mins, kwh = t.charge(8.0, 8.5, 0.4, 0.65)
+        self.assertAlmostEqual(kwh / 8.0, 0.5, delta=0.12)
+        self.assertGreater(mins, 3.0)
         self.assertGreater(t.confidence(), 0.5)
 
     def test_prior_without_data(self):
         t = LR.TankLearner()
         self.assertAlmostEqual(t.loss(0.4, 48.0), 0.4, places=2)
-        self.assertEqual(t.rate(8.5, 0.4), 8.5)
-        self.assertEqual(t.kwh_per_k(0.65), 0.65)
+        self.assertAlmostEqual(t.rate(8.5, 0.4), 8.5 - 0.4, delta=0.1)
+        self.assertAlmostEqual(t.kwh_per_k(0.65, 8.5, 0.4), 0.65, places=3)
         self.assertEqual(t.confidence(), 0.0)
 
     def test_draw_events_ignored(self):
@@ -134,6 +137,25 @@ class TankTests(unittest.TestCase):
             t.observe(ts, T, False, 0.0)
         self.assertEqual(t.n_idle, 0.0 + t.n_idle * 0)   # ingen hvilemåling bogført
         self.assertEqual(t.idle[0], 0.0)
+
+    def test_cycle_regression_learns_fixed_overhead(self):
+        """Hver opvarmning har et fast tillæg (opstart): 0,15 kWh og 6 min + pr. K."""
+        t = LR.TankLearner()
+        ts, T = 0.0, 45.0
+        for cyc in range(30):
+            dT = 3.0 + (cyc % 5) * 1.5
+            dur_min, el = 6 + dT * 4.0, 0.15 + 0.4 * dT
+            n = int(dur_min)
+            for m in range(n):
+                ts += 60
+                T += dT / n
+                t.observe(ts, T, True, el / (dur_min / 60))
+            for m in range(30):                   # hvile mellem opvarmninger
+                ts += 60
+                t.observe(ts, T, False, 0.0)
+        mins, kwh = t.charge(6.0, 8.5, 0.4, 0.65)
+        self.assertAlmostEqual(mins, 6 + 6 * 4.0, delta=4)
+        self.assertAlmostEqual(kwh, 0.15 + 0.4 * 6, delta=0.3)
 
     def test_roundtrip(self):
         t = self._run(hours=6)

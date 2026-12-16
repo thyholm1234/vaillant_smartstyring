@@ -39,7 +39,7 @@ Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever gen
 - **COP:** måler varme/el pr. bin (udetemp 2 K × fremløb 5 K) og korrigerer Carnot-modellen. Få data trækker mod typeskiltet, mere data mod målingerne (Bayesiansk indsnævring, langsom glemsel).
 - **Varmebehov:** timemiddel af rumvarme mod ΔT, **vind** og **sol** (solhøjde beregnes ud fra HA-lokation, skydække fra vejrprognosen): `Q = a·ΔT + b·vind·ΔT − c·sol + C·dT_rum/dt`. Giver sensorerne *effektiv udetemperatur* og *varmebehov næste 24 t*, som bruges til vejr-forvarmning. Angiv en **rumtemperatur-sensor** i opsætningen, så lærer den også husets varmekapacitet.
 - **Husmodel med to tidskonstanter (kræver rumføler):** hver dag tilpasses en 2R2C-model (hurtig rumluft + langsom hus-/gulvmasse) til de målte timer og sammenlignes med den enkle model. Kun hvis den reducerer kvadratfejlen med mindst 15 %, bruger planlæggeren den (2D-dynamisk programmering). Så forvarmer planen i tide, selvom rummet først mærker varmen efter nogle timer. Sensor `VP læring husmodel` viser hvilken model der er i brug.
-- **Varmtvandsbeholder:** afkøling (målt i hvile over mindst 45 min, uden tapning), opvarmningshastighed og kWh el pr. grad læres af følerens målinger. De indstillede værdier (*VP vand afkoling/opvarmning/kwh pr k*) er a priori og trækkes ud, efterhånden som der kommer data; vandplanen bruger de lærte værdier.
+- **Varmtvandsbeholder:** afkøling (målt i hvile over mindst 45 min, uden tapning) læres af følerens målinger, og hver opvarmning regnes som `tid = fast + pr. K` og `el = fast + pr. K` (opstart tæller med). Målt walk-forward på 5 åbne anlæg fra HeatpumpMonitor.org (`tools/tank_backtest.py`): varighedsfejl 10 min mod 57 min med faste værdier, el-fejl 24 % mod 402 %. De indstillede værdier (*VP vand afkoling/opvarmning/kwh pr k*) er a priori og trækkes ud, efterhånden som der kommer data; vandplanen bruger de lærte værdier.
 - **Elprisens døgnform:** lærer afvigelsen fra dagsgennemsnittet pr. klokketime (hverdag/weekend). Planen forlænges til 36 t med forventet pris efter de kendte timer, så den ikke tømmer huset lige før en pris, den endnu ikke kender.
 - Sensorer `VP læring …` viser hvad den har lært og hvor sikker den er. Timer med varmt vand springes over.
 
@@ -73,7 +73,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 86 tests: ren logik + integration i HA-kerne
+pytest            # 87 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens

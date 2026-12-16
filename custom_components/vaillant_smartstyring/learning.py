@@ -301,6 +301,9 @@ class TankLearner:
         self.n_heat = 0.0
         self._prev: tuple[float, float] | None = None   # (ts, T)
         self._anchor: list[float] | None = None         # [ts, T, Σ(T−T_rum)·h] ved start af hvilevindue
+        self.cyc = {"el": [0.0] * 5, "dur": [0.0] * 5}   # pr. opvarmning: Σ1, ΣΔT, ΣΔT², Σy, ΣΔT·y (med glemsel)
+        self.n_cyc = 0.0
+        self._cur: list[float] | None = None            # igangværende opvarmning [T0, Tmax, timer, kWh]
 
     WINDOW_S = 2700         # hvilemåling over mindst 45 min (følerens opløsning er 0,5 K)
 
@@ -308,10 +311,12 @@ class TankLearner:
         prev, self._prev = self._prev, ((ts, temp) if temp is not None else None)
         if prev is None or temp is None:
             self._anchor = None
+            self._cur = None
             return
         dt = ts - prev[0]
         if not 20 <= dt <= 900:
             self._anchor = None
+            self._cur = None
             return
         h = dt / 3600
         d = temp - prev[1]
@@ -323,12 +328,18 @@ class TankLearner:
         tm = (temp + prev[1]) / 2 - self.T_ROOM
         if heating:
             self._anchor = None
+            if self._cur is None:
+                self._cur = [prev[1], temp, 0.0, 0.0]
+            self._cur[1] = max(self._cur[1], temp)
+            self._cur[2] += h
+            self._cur[3] += (power_kw or 0.0) * h
             self.heat[0] += d
             self.heat[1] += h
             self.heat[2] += (power_kw or 0.0) * h
             self.heat[3] += tm * h
             self.n_heat += h
             return
+        self._end_cycle()
         if draw or temp < self.T_ROOM + 10:
             self._anchor = None
             return
@@ -354,27 +365,59 @@ class TankLearner:
         """K/h ved temperaturen ``t``."""
         return min(max(self.k(prior_loss, t_ref) * max(t - self.T_ROOM, 0.0), 0.05), 2.0)
 
-    def rate(self, prior_rate: float, prior_loss: float) -> float:
-        """Opvarmningshastighed [K/h] (brutto, dvs. inklusive det der går til tab)."""
-        net = self.heat[0] / self.heat[1] if self.heat[1] > 0.2 else None
-        if net is None:
-            return prior_rate
-        gross = net + self.k(prior_loss) * self.heat[3] / self.heat[1]
-        w = self.heat[1] / (self.heat[1] + 1.5)
-        return min(max(w * gross + (1 - w) * prior_rate, 2.0), 30.0)
+    CYC_FORGET = 0.97       # pr. opvarmning
+    CYC_LAMBDA = 3.0        # ridge mod a priori-hældning (≈ 3 opvarmninger)
+    DT_REF = 8.0            # typisk opvarmning [K] til at omregne til hastighed og kWh/K
 
-    def kwh_per_k(self, prior: float) -> float:
-        if self.heat[0] < 1.0 or self.heat[2] <= 0:
-            return prior
-        meas = self.heat[2] / self.heat[0]
-        w = self.heat[0] / (self.heat[0] + 15.0)      # 15 K (≈ 2 opvarmninger) før målingen vejer lige med a priori
-        return min(max(w * meas + (1 - w) * prior, 0.1), 2.0)
+    def _end_cycle(self) -> None:
+        c, self._cur = self._cur, None
+        if not c:
+            return
+        dT, dur = c[1] - c[0], c[2] * 60
+        if dur < 10 or dT < 2 or c[3] <= 0:
+            return                              # for kort/lille til at sige noget (fx cirkulation, afrimning)
+        self.n_cyc = self.n_cyc * self.CYC_FORGET + 1
+        for key, y in (("el", c[3]), ("dur", dur)):
+            a = self.cyc[key]
+            a[:] = [v * self.CYC_FORGET for v in a]
+            a[0] += 1
+            a[1] += dT
+            a[2] += dT * dT
+            a[3] += y
+            a[4] += dT * y
+
+    def _line(self, key: str, prior_b: float) -> tuple[float, float]:
+        """y = a + b·ΔT; ridge på b mod a priori (a mod 0)."""
+        w, sx, sxx, sy, sxy = self.cyc[key]
+        lam = self.CYC_LAMBDA
+        det = (w + 0.5) * (sxx + lam) - sx * sx
+        if det <= 1e-9:
+            return 0.0, prior_b
+        b = ((w + 0.5) * (sxy + lam * prior_b) - sx * sy) / det
+        return (sy - b * sx) / (w + 0.5), b
+
+    def charge(self, d_t: float, prior_rate: float, prior_loss: float, prior_kwh: float) -> tuple[float, float]:
+        """Forventet (minutter, kWh el) for at hæve beholderen ``d_t`` K. A priori: ``prior_rate``, ``prior_kwh``."""
+        a_e, b_e = self._line("el", prior_kwh)
+        a_d, b_d = self._line("dur", 60.0 / max(prior_rate - prior_loss, 1.0))
+        return max(a_d + b_d * d_t, 3.0), max(a_e + b_e * d_t, 0.0)
+
+    def rate(self, prior_rate: float, prior_loss: float) -> float:
+        """Opvarmningshastighed [K/h] for en typisk opvarmning (inkl. opstart), til ``water_plan``."""
+        minutes, _ = self.charge(self.DT_REF, prior_rate, prior_loss, 0.0)
+        return min(max(self.DT_REF / (minutes / 60.0), 2.0), 30.0)
+
+    def kwh_per_k(self, prior: float, prior_rate: float = 8.5, prior_loss: float = 0.4) -> float:
+        """kWh el pr. K for en typisk opvarmning (inkl. opstart)."""
+        _, kwh = self.charge(self.DT_REF, prior_rate, prior_loss, prior)
+        return min(max(kwh / self.DT_REF, 0.1), 2.0)
 
     def confidence(self) -> float:
-        return round(min(self.n_idle / (self.n_idle + self.PRIOR_H), self.n_heat / (self.n_heat + 1.5)), 2)
+        return round(min(self.n_idle / (self.n_idle + self.PRIOR_H), self.n_cyc / (self.n_cyc + 3.0)), 2)
 
     def dump(self) -> dict:
-        return {"idle": self.idle, "heat": self.heat, "ni": self.n_idle, "nh": self.n_heat}
+        return {"idle": self.idle, "heat": self.heat, "ni": self.n_idle, "nh": self.n_heat,
+                "cyc": self.cyc, "nc": self.n_cyc}
 
     def load(self, d: dict) -> None:
         try:
@@ -382,6 +425,10 @@ class TankLearner:
             if len(idle) == 2 and len(heat) == 4:
                 self.idle, self.heat = idle, heat
                 self.n_idle, self.n_heat = float(d.get("ni", 0)), float(d.get("nh", 0))
+                cyc = d.get("cyc") or {}
+                if all(len(cyc.get(k, [])) == 5 for k in ("el", "dur")):
+                    self.cyc = {k: [float(v) for v in cyc[k]] for k in ("el", "dur")}
+                    self.n_cyc = float(d.get("nc", 0))
         except (KeyError, TypeError, ValueError):
             pass
 
