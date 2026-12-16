@@ -18,6 +18,7 @@ from homeassistant.util import dt as dt_util
 from . import derived as drv
 from . import backtest as bt
 from . import advisor, house, learning, logic, metrics, schedule
+from . import legacy
 from . import plan as mpc
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
                     CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_TOMORROW,
@@ -154,6 +155,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.lock_target = sv.get("lock_target", self.lock_target)
         if sv.get("seeded"):
             self._seed.clear()
+        self._fresh = not sv            # intet gemt endnu: første start (gammelt setup kan importeres)
         if sv.get("ctrl_since"):
             self.ctrl_since = dt_util.parse_datetime(sv["ctrl_since"])
         self.pump_card = {int(k): float(v) for k, v in (sv.get("pump_card") or {}).items()}
@@ -775,7 +777,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         adj = lambda s: self._heat_slots(s, now, out, lf, p)  # noqa: E731
         return logic.legionella_plan(
             adj(self._slots_of(self.price_entity)), adj(self._slots_of(self.tomorrow_entity)), adj(self._slots_of(self.forecast_entity)),
-            tom is not None and tom.state == "on", now, self.leg_last, self.p, enabled=self.sw["legionella"])
+            tom is not None and tom.state == "on", now,
+            self.leg_last or (now - timedelta(days=p["legionella_interval"] - p["legionella_vindue"])),
+            self.p, enabled=self.sw["legionella"])
 
     def _legionella_start(self, plan: datetime | None, state: str, now: datetime) -> None:
         if (self._charging or not (self.sw["legionella"] and self.sw["vand_plan"]) or state not in logic.LEVELS
@@ -874,6 +878,40 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if get:
             await asyncio.sleep(2)
             await mqtt.async_publish(self.hass, f"{base}/get", "")
+
+    def import_legacy(self) -> int:
+        """Første start: overtag værdier fra det gamle hjælper-setup (input_number.vp_… osv.).
+
+        Kaldes efter at entiteterne er gendannet; brugerens nye værdier (gendannet tilstand) vinder ikke,
+        da der på første start ingen er. Returnerer antal overførte værdier.
+        """
+        if not self._fresh:
+            return 0
+        self._fresh = False
+
+        def get(eid: str) -> str | None:
+            st = self.hass.states.get(eid)
+            return st.state if st else None
+
+        def parse(v: str) -> datetime | None:
+            d = dt_util.parse_datetime(v)
+            return dt_util.as_utc(d.replace(tzinfo=dt_util.get_default_time_zone()) if d and d.tzinfo is None else d) \
+                if d else None
+
+        got = legacy.collect(get, parse)
+        self.p.update(got["p"])
+        self.sw.update(got["sw"])
+        self.times.update(got["times"])
+        self.sel.update(got["sel"])
+        self.texts.update(got["texts"])
+        for k in got["p"]:
+            self._seed.pop(k, None)          # basis fra det gamle setup i stedet for VRC700
+        for k, v in got["state"].items():
+            setattr(self, k, v)
+        n = sum(len(v) for v in got.values())
+        if n:
+            _LOGGER.warning("Importerede %d værdier fra det gamle vp_-hjælpersetup", n)
+        return n
 
     def _seed_basis(self) -> None:
         """Første start: basis = det VRC700 står på nu, så styringen tager over uden spring."""

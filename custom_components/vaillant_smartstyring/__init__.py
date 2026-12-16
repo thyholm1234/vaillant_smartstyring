@@ -19,6 +19,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coord.async_setup()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coord.import_legacy()
     await coord.async_config_entry_first_refresh()
 
     def _all() -> list[VaillantCoordinator]:

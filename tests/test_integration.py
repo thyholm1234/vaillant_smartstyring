@@ -267,3 +267,40 @@ async def test_two_node_plan_and_tank_outputs(hass, setup, mqtt_mock):
     assert st.get("sensor.vp_laering_husmodel").state == "2-knude"
     assert float(st.get("sensor.vp_laering_vand_afkoling").state) > 0
     assert st.get("sensor.vp_laering_vand_tillid") is not None
+
+
+async def test_imports_old_helper_setup(hass, mqtt_mock):
+    """Første start med det gamle hjælper-setup: værdier og tilstand overtages."""
+    _prices(hass)
+    _ebus(hass)
+    s = hass.states.async_set
+    s("input_number.vp_rum_dag_basis", "18.0")
+    s("input_number.vp_min_rumtemp", "16.5")
+    s("input_number.vp_netabonnement_dinel", "62.5")
+    s("input_number.vp_bagud_graense", "-9999")            # udenfor grænser: springes over
+    s("input_boolean.vp_legionella", "on")
+    s("input_datetime.vp_vand_frist_1", "06:30:00")
+    s("input_datetime.vp_legionella_sidst", "2026-12-15 03:19:03")
+    s("input_select.vp_flow_maal_type", "Fast l/h")
+    s("input_text.vp_pumpe_flow_kort", "25:854,50:1447")
+    for k, v in (("varme_rum", "100"), ("el_rum", "40"), ("varme_vand", "20"), ("el_vand", "10")):
+        s(f"input_number.vp_scop_start_{k}", v)
+    entry = MockConfigEntry(domain=DOMAIN, data={**DEFAULTS, "poll_ebusd": False})
+    entry.add_to_hass(hass)
+    with patch("asyncio.sleep", _fast):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    st = hass.states
+    coord = hass.data[DOMAIN][entry.entry_id]
+    assert st.get("number.vp_rum_dag_basis").state == "18.0"            # fra gammelt setup, ikke VRC700 (20)
+    assert st.get("number.vp_rum_nat_basis").state == "17.0"            # findes ikke gammelt: fra VRC700
+    assert st.get("number.vp_min_rumtemp").state == "16.5"
+    assert st.get("number.vp_netabonnement").state == "62.5"
+    assert st.get("number.vp_bagud_graense").state == "-300"
+    assert st.get("switch.vp_legionella").state == "on"
+    assert st.get("time.vp_vand_frist_1").state == "06:30:00"
+    assert st.get("select.vp_flow_maal_type").state == "Fast l/h"
+    assert coord.leg_last is not None and coord.leg_last.tzinfo is not None
+    assert coord.pump_card == {25: 854.0, 50: 1447.0}
+    assert coord.scop_start == {"yh": 100.0, "eh": 40.0, "yw": 20.0, "ew": 10.0}
+    await hass.config_entries.async_unload(entry.entry_id)

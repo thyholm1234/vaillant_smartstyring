@@ -53,6 +53,13 @@ Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever gen
 2. *Indstillinger → Enheder & tjenester → Tilføj integration → Vaillant smartstyring*. Standardværdierne passer til `ebusd`, kreds `700` og præfikset `heating_ebusd`.
 3. Det er det hele. **Smart prisstyring er tændt fra start** og går forsigtigt i gang (se *Blød start* nedenfor). Vil du først se, hvad den ville gøre, så sluk `switch.vp_smart_prisstyring`. Så rører integrationen ikke VRC700's mål.
 
+## Migrering fra det gamle hjælper-setup
+Ved første start overtager integrationen værdierne fra de gamle hjælpere (`input_number.vp_…`, `input_boolean.vp_…`, `input_datetime.vp_…`, `input_select.vp_…`, `input_text.vp_…`), herunder sidste legionella, SCOP-startpunkt og pumpe-flowkort. Rækkefølgen:
+1. Tag en backup. Sluk de gamle `varmepumpe_…`-automationer.
+2. Slet de gamle **sensor-hjælpere** (skabelon, integral, forbrugsmåler, statistik med "VP" i navnet). De har samme entity_id som integrationens sensorer. **Behold `input_…`-hjælperne**, for dem importeres der fra.
+3. Installér integrationen og tilføj den. Loggen skriver "Importerede N værdier fra det gamle vp_-hjælpersetup".
+4. Når alt kører, sletter du `input_…`-hjælperne, `script.vp_…` og de gamle automationer.
+
 ## Blød start
 - **Basis fra VRC700:** Ved første start sættes *VP rum dag basis*, *rum nat basis* og *varmt vand basis* til det, VRC700 står på (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`). Der skrives intet, før de er hentet. Har du allerede sat basisværdier, beholdes de.
 - **Indkøring:** Afvigelserne fra basis (pristillæg/-fradrag og MPC-planens forskydning) starter ved 25 % og vokser til fuld styrke over *VP indkøring dage* (standard 21). Det går hurtigere, hvis varmebehovsmodellen bliver sikker før tid. Sensoren `VP indkøring` viser den aktuelle styrke i %. Sæt dagene til 0 for at styre med fuld styrke med det samme.
@@ -77,7 +84,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 91 tests: ren logik + integration i HA-kerne
+pytest            # 92 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens
