@@ -74,6 +74,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.forecast_wx: list[tuple[datetime, float, float | None, float | None]] = []
         # selvlæring
         self.cop_learner = learning.CopLearner()
+        self.price_profile = learning.PriceProfile()
         self.demand = learning.DemandLearner()
         self._hour = learning.HourAccumulator()
         self._learn_ts: float | None = None
@@ -147,6 +148,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.curve_last = sv.get("curve_last", 0.0)
         self.cop_learner.load(sv.get("cop_learner") or {})
         self.demand.load(sv.get("demand") or {})
+        self.price_profile.load(sv.get("price_profile") or {})
         self.history = list(sv.get("history") or [])
         self.bt_days = list(sv.get("bt_days") or [])
         for grp, objs in (("integrators", self.integrators), ("periods", self.periods)):
@@ -191,7 +193,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "curve_at": iso(self.curve_at), "curve_last": self.curve_last,
             "leg_last": iso(self.leg_last), "leg_attempt": iso(self.leg_attempt),
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
-            "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(),
+            "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:],
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
@@ -356,8 +358,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return []
         start = now.replace(minute=0, second=0, microsecond=0)
         by_hour: dict[datetime, list[float]] = {}
+        days: dict = {}
         for s in slots:
-            by_hour.setdefault(s.start.astimezone(now.tzinfo).replace(minute=0, second=0, microsecond=0), []).append(s.price)
+            ls = s.start.astimezone(now.tzinfo)
+            by_hour.setdefault(ls.replace(minute=0, second=0, microsecond=0), []).append(s.price)
+            days.setdefault(ls.date(), []).append((ls.hour, s.price))
+        self.price_profile.observe(days)
+        known = [sum(v) / len(v) for t, v in sorted(by_hour.items()) if t >= start]
+        level = sum(known) / len(known) if known else 0.0
+        n_known = 0
         temps = self.forecast_temps or [(now, outside)]
         wx = self.forecast_wx
         fmin = _num(self.hass, self.raw_entity("hc1min"), 25) or 25
@@ -368,7 +377,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             t = start + timedelta(hours=k)
             pr = by_hour.get(t)
             if not pr:
-                break
+                if n_known == 0 or k >= 36:
+                    break
+                pr = [self.price_profile.predict(t.date(), t.hour, level, k - n_known)]   # forventet, ikke kendt
+            else:
+                n_known = k + 1
             mid = t + timedelta(minutes=30)
             to = logic.temp_at(temps, mid)
             near = min(wx, key=lambda w: abs((w[0] - mid).total_seconds())) if wx else None

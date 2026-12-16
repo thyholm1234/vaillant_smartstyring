@@ -38,6 +38,7 @@ Første fane i dashboardet (**Plan**) viser rumtemperatur (plan, faktisk, bånd)
 Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever genstart; nulstil med `learning_reset`):
 - **COP:** måler varme/el pr. bin (udetemp 2 K × fremløb 5 K) og korrigerer Carnot-modellen. Få data trækker mod typeskiltet, mere data mod målingerne (Bayesiansk indsnævring, langsom glemsel).
 - **Varmebehov:** timemiddel af rumvarme mod ΔT, **vind** og **sol** (solhøjde beregnes ud fra HA-lokation, skydække fra vejrprognosen): `Q = a·ΔT + b·vind·ΔT − c·sol + C·dT_rum/dt`. Giver sensorerne *effektiv udetemperatur* og *varmebehov næste 24 t*, som bruges til vejr-forvarmning. Angiv en **rumtemperatur-sensor** i opsætningen, så lærer den også husets varmekapacitet.
+- **Elprisens døgnform:** lærer afvigelsen fra dagsgennemsnittet pr. klokketime (hverdag/weekend). Planen forlænges til 36 t med forventet pris efter de kendte timer, så den ikke tømmer huset lige før en pris, den endnu ikke kender.
 - Sensorer `VP læring …` viser hvad den har lært og hvor sikker den er. Timer med varmt vand springes over.
 
 ## Forudsætninger
@@ -70,7 +71,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 58 tests: ren logik + integration i HA-kerne
+pytest            # 70 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens

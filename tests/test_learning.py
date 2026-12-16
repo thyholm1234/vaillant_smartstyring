@@ -146,3 +146,38 @@ class HeatAdjustWithLearnedCop(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PriceProfileTests(unittest.TestCase):
+    def _day(self, d, f):
+        return {d: [(h, f(h)) for h in range(24) for _ in range(4)]}
+
+    def test_learns_shape_and_predicts_with_decay(self):
+        from datetime import date
+        pp = LR.PriceProfile()
+        for i in range(1, 6):
+            pp.observe(self._day(date(2026, 12, i), lambda h: 1.0 + (0.5 if 17 <= h <= 20 else -0.2 if h < 6 else 0)))
+        peak_near = pp.predict(date(2026, 12, 7), 18, 1.0, 1)
+        peak_far = pp.predict(date(2026, 12, 7), 18, 1.0, 30)
+        night = pp.predict(date(2026, 12, 7), 3, 1.0, 1)
+        self.assertGreater(peak_near, 1.15)
+        self.assertGreater(peak_near, peak_far)
+        self.assertLess(night, 1.0)
+
+    def test_incomplete_or_repeated_days_ignored(self):
+        from datetime import date
+        pp = LR.PriceProfile()
+        pp.observe({date(2026, 12, 1): [(h, 1.0) for h in range(10)]})
+        self.assertEqual(pp.n["wd"], 0)
+        full = self._day(date(2026, 12, 2), lambda h: float(h))
+        pp.observe(full)
+        pp.observe(full)
+        self.assertEqual(pp.n["wd"], 1)
+
+    def test_roundtrip(self):
+        from datetime import date
+        pp = LR.PriceProfile()
+        pp.observe(self._day(date(2026, 12, 2), lambda h: float(h)))
+        q = LR.PriceProfile()
+        q.load(pp.dump())
+        self.assertEqual(q.dump(), pp.dump())

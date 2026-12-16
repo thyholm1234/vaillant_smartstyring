@@ -89,6 +89,13 @@ async def test_mpc_plan_is_published_and_bounded(hass, setup, mqtt_mock):
     assert hass.states.get("sensor.vp_backtest") is not None
 
 
+async def test_plan_extends_beyond_known_prices(hass, setup, mqtt_mock):
+    await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
+    await hass.async_block_till_done()
+    tl = hass.states.get("sensor.vp_plan").attributes["timeline"]
+    assert len(tl) >= 30          # kun ~12 t pris er kendt; resten er forventet fra døgnprofilen
+
+
 async def test_smart_control_writes_targets(hass, setup, mqtt_mock):
     await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_mpc_planlaegning"}, blocking=True)
     await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)

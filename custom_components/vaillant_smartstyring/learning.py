@@ -278,6 +278,64 @@ class DemandLearner:
 
 
 # --------------------------------------------------------------------------
+# Elprisens døgnprofil (til timer uden kendt pris)
+# --------------------------------------------------------------------------
+class PriceProfile:
+    """Lært døgnform på elprisen: afvigelse fra dagsgennemsnittet pr. klokketime, hverdag og weekend hver for sig.
+
+    Børsprisen er kun kendt til midnat (før kl. ~13) eller til næste midnat (efter). Planlæggeren har brug for et
+    forventet prisforløb efter det kendte, ellers ender den med at tømme huset lige før en pris, den ikke kender.
+    ``predict`` returnerer niveau + profil, trukket mod niveauet jo længere frem (profilen er kun en middelform).
+    """
+    ALPHA = 0.12        # glemsel pr. ny dag (≈ 8 dages hukommelse)
+    TRUST = 0.7         # andel af profilen der bruges (resten er "ved ikke")
+
+    def __init__(self) -> None:
+        self.prof = {"wd": [0.0] * 24, "we": [0.0] * 24}
+        self.n = {"wd": 0, "we": 0}
+        self.last: str | None = None
+
+    def observe(self, slots_by_day: dict) -> None:
+        """``slots_by_day``: {date: [(hour, price), ...]}. Kun hele dage (24 timer) tæller, hver dag kun én gang."""
+        for day in sorted(slots_by_day):
+            if self.last is not None and day.isoformat() <= self.last:
+                continue
+            by_h: dict[int, list[float]] = {}
+            for h, pr in slots_by_day[day]:
+                by_h.setdefault(h, []).append(pr)
+            if len(by_h) < 24:
+                continue
+            hm = [sum(by_h[h]) / len(by_h[h]) for h in range(24)]
+            avg = sum(hm) / 24
+            k = "we" if day.weekday() >= 5 else "wd"
+            w = 1.0 if self.n[k] == 0 else self.ALPHA
+            self.prof[k] = [(1 - w) * o + w * (v - avg) for o, v in zip(self.prof[k], hm)]
+            self.n[k] += 1
+            self.last = day.isoformat()
+
+    def predict(self, day, hour: int, level: float, ahead_h: float) -> float:
+        """Forventet pris ``ahead_h`` timer efter sidste kendte time."""
+        k = "we" if day.weekday() >= 5 else "wd"
+        if self.n[k] == 0:
+            return level
+        conf = self.TRUST * self.n[k] / (self.n[k] + 2) * (0.5 ** (ahead_h / 36))
+        return level + conf * self.prof[k][hour]
+
+    def dump(self) -> dict:
+        return {"prof": self.prof, "n": self.n, "last": self.last}
+
+    def load(self, d: dict) -> None:
+        try:
+            prof = {k: [float(v) for v in d["prof"][k]] for k in ("wd", "we")}
+            if all(len(v) == 24 for v in prof.values()):
+                self.prof = prof
+                self.n = {k: int(d["n"][k]) for k in ("wd", "we")}
+                self.last = d.get("last")
+        except (KeyError, TypeError, ValueError):
+            pass
+
+
+# --------------------------------------------------------------------------
 # Timemiddelværdier
 # --------------------------------------------------------------------------
 class HourAccumulator:
