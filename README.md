@@ -51,8 +51,12 @@ Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever gen
 ## Installation
 1. Kopiér `custom_components/vaillant_smartstyring` til `<config>/custom_components/` (eller tilføj repoet i HACS som brugerdefineret repository). Genstart.
 2. *Indstillinger → Enheder & tjenester → Tilføj integration → Vaillant smartstyring*. Standardværdierne passer til `ebusd`, kreds `700` og præfikset `heating_ebusd`.
-3. Sæt basisværdier (*VP rum dag basis*, *rum nat basis*, *varmt vand basis*) og tænd derefter `switch.vp_smart_prisstyring`.
-   **Smart prisstyring er slukket fra start, og så rører integrationen ikke VRC700's mål.**
+3. Det er det hele. **Smart prisstyring er tændt fra start** og går forsigtigt i gang (se *Blød start* nedenfor). Vil du først se, hvad den ville gøre, så sluk `switch.vp_smart_prisstyring`. Så rører integrationen ikke VRC700's mål.
+
+## Blød start
+- **Basis fra VRC700:** Ved første start sættes *VP rum dag basis*, *rum nat basis* og *varmt vand basis* til det, VRC700 står på (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`). Der skrives intet, før de er hentet. Har du allerede sat basisværdier, beholdes de.
+- **Indkøring:** Afvigelserne fra basis (pristillæg/-fradrag og MPC-planens forskydning) starter ved 25 % og vokser til fuld styrke over *VP indkøring dage* (standard 21). Det går hurtigere, hvis varmebehovsmodellen bliver sikker før tid. Sensoren `VP indkøring` viser den aktuelle styrke i %. Sæt dagene til 0 for at styre med fuld styrke med det samme.
+- **Små skridt:** Rummålene flyttes højst 0,5 °C pr. 30 min, også efter indkøringen. Ude/ferie, pause og fejlsikring slår igennem med det samme.
 
 Entiteterne hedder `sensor.vp_…`, `number.vp_…`, `switch.vp_…`, `select.vp_…`, `time.vp_…`, `text.vp_…` (fast `entity_id`, uafhængigt af enhedsnavn).
 
@@ -73,7 +77,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 87 tests: ren logik + integration i HA-kerne
+pytest            # 91 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens

@@ -72,7 +72,18 @@ async def test_entities_created(hass, setup):
         assert st.get(e) is not None, e
     assert st.get("sensor.vp_cop").state == "4.0"
     assert st.get("binary_sensor.vp_kompressor_korer").state == "on"
-    assert st.get("sensor.vp_styringstilstand").state == "fra"          # slukket fra start
+    assert st.get("sensor.vp_styringstilstand").state == "billig"       # tændt fra start
+
+
+async def test_starts_gently_from_vrc_values(hass, setup, mqtt_mock):
+    """Første start: basis hentes fra VRC700, og afvigelserne er små (indkøring)."""
+    st = hass.states
+    assert st.get("number.vp_rum_dag_basis").state == "20.0"            # VRC700 stod på 20
+    assert st.get("number.vp_rum_nat_basis").state == "17.0"
+    assert st.get("number.vp_varmt_vand_basis").state == "50.0"
+    assert st.get("sensor.vp_indkoring").state == "25"
+    assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set") == []        # +1 K · 25 % → ingen ændring
+    assert published(mqtt_mock, "ebusd/700/HwcTempDesired/set")[-1] == "51"   # +5 K · 25 % → +1 K
 
 
 async def test_mpc_plan_is_published_and_bounded(hass, setup, mqtt_mock):
@@ -98,14 +109,20 @@ async def test_plan_extends_beyond_known_prices(hass, setup, mqtt_mock):
 
 async def test_smart_control_writes_targets(hass, setup, mqtt_mock):
     await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_mpc_planlaegning"}, blocking=True)
-    await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
+    await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_indkoering_dage", "value": 0},
+                                   blocking=True)
+    await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_rum_dag_basis", "value": 21},
+                                   blocking=True)
+    await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_rum_nat_basis", "value": 18},
+                                   blocking=True)
     await hass.async_block_till_done()
     assert hass.states.get("sensor.vp_prisniveau").state == "billig"
     assert hass.states.get("sensor.vp_styringstilstand").state == "billig"
-    assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] == "22"
-    assert published(mqtt_mock, "ebusd/700/Z1NightTemp/set")[-1] == "19"
+    # fuld styrke ønsker 22/19, men rummet flyttes højst 0,5 K ad gangen fra VRC700's 20/17
+    assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] == "20.5"
+    assert published(mqtt_mock, "ebusd/700/Z1NightTemp/set")[-1] == "17.5"
     assert published(mqtt_mock, "ebusd/700/HwcTempDesired/set")[-1] == "55"
-    assert hass.states.get("sensor.vp_mal_rum_dag").state == "22.0"
+    assert hass.states.get("sensor.vp_mal_rum_dag").state == "20.5"
 
 
 async def test_pause_and_off_state(hass, setup, mqtt_mock):

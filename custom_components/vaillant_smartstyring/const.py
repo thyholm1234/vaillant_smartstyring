@@ -70,6 +70,8 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("boost_min_udetemp", "VP boost min udetemp", -20, 10, 0.5, "°C", -3),
     ("boost_max_el", "VP boost max el", 0.5, 8, 0.1, "kW", 3.5),
     ("min_tid_i_tilstand", "VP min tid i tilstand", 0, 240, 5, "min", 60),
+    # indkøring: afvigelser fra basis starter ved 25 % og vokser til fuld styrke (0 = fra)
+    ("indkoering_dage", "VP indkøring dage", 0, 60, 1, "d", 21),
     ("vand_frist_1_temp", "VP vand frist 1 temp", 35, 60, 0.5, "°C", 50),
     ("vand_frist_2_temp", "VP vand frist 2 temp", 35, 60, 0.5, "°C", 45),
     ("vand_hold_temp", "VP vand hold temp", 30, 50, 0.5, "°C", 38),
@@ -106,7 +108,7 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
 
 # key, navn, standard  (nøgle = tidligere input_boolean.vp_<key>)
 SWITCHES: list[tuple[str, str, bool]] = [
-    ("smart_prisstyring", "VP smart prisstyring", False),
+    ("smart_prisstyring", "VP smart prisstyring", True),
     ("mpc_planlaegning", "VP optimeret rumplan (MPC)", True),
     ("vejr_forvarmning", "VP vejr forvarmning", False),
     ("prisforvarmning", "VP prisforvarmning", False),

@@ -96,6 +96,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._prot: str = "ok"
         self._last_written: dict[str, float] = {}
         self._charging = False
+        # første start: basisværdier hentes fra VRC700 (nøgle -> ebusd-entitet), så intet ændres brat
+        self._seed: dict[str, str] = {"rum_dag_basis": "z1daytemp", "rum_nat_basis": "z1nighttemp",
+                                      "varmt_vand_basis": "hwctempdesired"}
+        self.ctrl_since: datetime | None = None      # første gang styringen var aktiv (indkøring)
+        self._slew: dict[str, tuple[float, datetime | None]] = {}
         # valg/tekster/målere/tilstand der ikke er HA-entiteter
         self.sel: dict[str, str] = {k: d for k, _n, _o, d in LOCAL_SELECTS}
         self.texts: dict[str, str] = {k: d for k, _n, _m, d in TEXTS}
@@ -147,6 +152,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if sv.get(k):
                 setattr(self, k, dt_util.parse_datetime(sv[k]))
         self.lock_target = sv.get("lock_target", self.lock_target)
+        if sv.get("seeded"):
+            self._seed.clear()
+        if sv.get("ctrl_since"):
+            self.ctrl_since = dt_util.parse_datetime(sv["ctrl_since"])
         self.pump_card = {int(k): float(v) for k, v in (sv.get("pump_card") or {}).items()}
         self.scop_start = sv.get("scop_start", {})
         self.curve_last = sv.get("curve_last", 0.0)
@@ -200,6 +209,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "curve_at": iso(self.curve_at), "curve_last": self.curve_last,
             "leg_last": iso(self.leg_last), "leg_attempt": iso(self.leg_attempt),
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
+            "seeded": not self._seed, "ctrl_since": iso(self.ctrl_since),
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
             "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:],
@@ -505,6 +515,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "model_fejl_kw": round(self.demand.err, 2) if self.demand.err is not None else None,
             "model_tillid": self.demand.confidence(),
             "timer_laert": round(self.demand.n),
+            "indkoering": round(100 * self._ramp(now)),
         }
 
     def _advice_outputs(self, slots: list[logic.Slot]) -> dict[str, Any]:
@@ -602,6 +613,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         outside_b = _num(hass, f"sensor.{self.ep}_broadcast_outsidetemp", outside)
         room = _num(hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None
         status = (hass.states.get(self.e("rundatastatuscode", True)) or _Dummy).state or ""
+        if self._seed and ebus_ok:
+            self._seed_basis()
 
         outside_now = _num(hass, self.e("displayedoutsidetemp"))
         slots = self._heat_slots(raw_slots, now, outside_now, self._room_flow_fn(), p)
@@ -664,8 +677,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 t_dag = min(max(logic._half(p["rum_dag_basis"] + plan_off), p["min_rumtemp"]), p["max_rumtemp"])
                 t_nat = min(max(logic._half(p["rum_nat_basis"] + plan_off), p["rum_nat_basis"] + pp["lo"]),
                             p["rum_nat_basis"] + pp["hi"])
-        self._off_now = plan_off or 0.0
         t_vand = logic.water_target(state, self.sw["vand_plan"], self.lock_until, self.lock_target, now, p)
+        t_dag, t_nat, t_vand = self._gentle(state, t_dag, t_nat, t_vand, now)
+        self._off_now = (t_dag - p["rum_dag_basis"]) if plan_off is not None else 0.0
 
         deadlines = []
         for key, tk in (("vand_frist_1", "vand_frist_1_temp"), ("vand_frist_2", "vand_frist_2_temp")):
@@ -861,9 +875,54 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await asyncio.sleep(2)
             await mqtt.async_publish(self.hass, f"{base}/get", "")
 
+    def _seed_basis(self) -> None:
+        """Første start: basis = det VRC700 står på nu, så styringen tager over uden spring."""
+        lims = {k: (lo, hi, st) for k, _n, lo, hi, st, _u, _d in NUMBERS}
+        for key, ent in list(self._seed.items()):
+            v = _num(self.hass, self.e(ent))
+            if v is None:
+                continue
+            lo, hi, st = lims[key]
+            self.p[key] = float(min(max(round(v / st) * st, lo), hi))
+            del self._seed[key]
+            _LOGGER.info("Basis %s sat fra VRC700: %s", key, self.p[key])
+
+    def _ramp(self, now: datetime) -> float:
+        days = (now - self.ctrl_since).total_seconds() / 86400 if self.ctrl_since else 0.0
+        return logic.ramp_factor(days, self.demand.confidence(), self.p["indkoering_dage"])
+
+    def _gentle(self, state: str, day: float, night: float, water: float,
+                now: datetime) -> tuple[float, float, float]:
+        """Små ændringer: afvigelser fra basis dæmpes i indkøringen, og rummet flyttes højst 0,5 K pr. 30 min.
+
+        Gælder kun prisstyringens niveauer; ude/pause/fejlsikring slår igennem med det samme.
+        """
+        p = self.p
+        if state not in logic.LEVELS:
+            self._slew = {k: (v, None) for k, v in (("day", day), ("night", night))}
+            return day, night, water
+        if self.ctrl_since is None:
+            self.ctrl_since = now
+        ramp = self._ramp(now)
+        day = logic.soften(day, p["rum_dag_basis"], ramp, 0.5)
+        night = logic.soften(night, p["rum_nat_basis"], ramp, 0.5)
+        if not self.sw["vand_plan"]:
+            water = int(logic.soften(water, p["varmt_vand_basis"], ramp, 1))
+        out = []
+        for key, ent, t in (("day", "z1daytemp", day), ("night", "z1nighttemp", night)):
+            prev, at = self._slew.get(key, (_num(self.hass, self.e(ent)), None))
+            new = logic.limit_step(t, prev, at, now, 0.5, timedelta(minutes=30))
+            if new != prev:
+                at = now
+            self._slew[key] = (new, at)
+            out.append(new)
+        return out[0], out[1], water
+
     async def _write_targets(self, day: float, night: float, water: float) -> None:
         """Skriv kun ved ændring, og kun når smart prisstyring er tændt (ellers røres VRC700 ikke)."""
         if self._state == "fra":  # styring slukket: VRC700 røres ikke
+            return
+        if self._seed:            # basis endnu ikke hentet fra VRC700: skriv intet
             return
         for param, entity, target in (("Z1DayTemp", "z1daytemp", day), ("Z1NightTemp", "z1nighttemp", night),
                                        ("HwcTempDesired", "hwctempdesired", water)):

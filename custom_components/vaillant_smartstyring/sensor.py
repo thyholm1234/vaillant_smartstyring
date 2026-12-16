@@ -98,6 +98,7 @@ MEASURED = [
     ("learn", "model_fejl_kw", "VP læring modelfejl", "kW", None, M),
     ("learn", "model_tillid", "VP læring varmebehov tillid", None, None, M),
     ("learn", "timer_laert", "VP læring timer", "h", None, M),
+    ("learn", "indkoering", "VP indkøring", "%", None, M),
     ("backtest", "opnaaet_kr", "VP backtest opnået besparelse 7 d", "DKK", None, M),
     ("backtest", "potentiale_kr", "VP backtest mulig besparelse 7 d", "DKK", None, M),
     ("backtest", "effektivitet", "VP backtest effektivitet", "%", None, M),

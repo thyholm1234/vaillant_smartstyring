@@ -27,6 +27,7 @@ class VNumber(VaillantEntity, NumberEntity, RestoreEntity):
         if (last := await self.async_get_last_state()) is not None:
             try:
                 self.coordinator.p[self._k] = float(last.state)
+                self.coordinator._seed.pop(self._k, None)   # brugerens egen basis bevares
             except ValueError:
                 pass
 

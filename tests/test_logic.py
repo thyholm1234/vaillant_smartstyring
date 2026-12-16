@@ -136,3 +136,26 @@ class T(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGentle(unittest.TestCase):
+    def test_ramp(self):
+        self.assertEqual(L.ramp_factor(0, 0, 21), 0.25)
+        self.assertEqual(L.ramp_factor(21, 0, 21), 1.0)
+        self.assertEqual(L.ramp_factor(0, 0.75, 21), 1.0)      # sikker model -> fuld styrke før tid
+        self.assertEqual(L.ramp_factor(0, 0, 0), 1.0)          # indkøring slået fra
+        self.assertTrue(0.25 < L.ramp_factor(7, 0.1, 21) < 1)
+
+    def test_soften(self):
+        self.assertEqual(L.soften(22, 21, 0.25, 0.5), 21)
+        self.assertEqual(L.soften(23, 21, 0.5, 0.5), 22)
+        self.assertEqual(L.soften(19, 21, 0.4, 0.5), 20.5)
+        self.assertEqual(L.soften(55, 50, 0.25, 1), 51)
+
+    def test_limit_step(self):
+        now = datetime(2026, 1, 1, 12, 0)
+        self.assertEqual(L.limit_step(22, 20, None, now, 0.5, timedelta(minutes=30)), 20.5)
+        self.assertEqual(L.limit_step(22, 20.5, now - timedelta(minutes=10), now, 0.5, timedelta(minutes=30)), 20.5)
+        self.assertEqual(L.limit_step(22, 20.5, now - timedelta(minutes=30), now, 0.5, timedelta(minutes=30)), 21)
+        self.assertEqual(L.limit_step(19, 20, None, now, 0.5, timedelta(minutes=30)), 19.5)
+        self.assertEqual(L.limit_step(21, None, None, now, 0.5, timedelta(minutes=30)), 21)

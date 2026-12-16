@@ -262,6 +262,35 @@ def room_target(state: str, base: float, room: float | None, p: dict) -> float:
     return _half(t)
 
 
+def ramp_factor(days_active: float, confidence: float, ramp_days: float) -> float:
+    """Indkøring: hvor stor en del af de ønskede afvigelser fra basis der bruges (0,25..1).
+
+    Starter med en fjerdedel og når fuld styrke efter ``ramp_days`` dages styring, eller før,
+    når varmebehovsmodellen er sikker (tillid 0,75). ``ramp_days`` = 0 slår indkøring fra.
+    """
+    if ramp_days <= 0:
+        return 1.0
+    prog = max(min(1.0, max(days_active, 0.0) / ramp_days), min(1.0, max(confidence, 0.0) / 0.75))
+    return round(0.25 + 0.75 * prog, 2)
+
+
+def soften(target: float, base: float, factor: float, step: float) -> float:
+    """Skalér afvigelsen fra basis og afrund til ``step`` (rundes mod basis)."""
+    d = (target - base) * factor
+    n = int(abs(d) / step + 1e-9)
+    return base + (n * step if d >= 0 else -n * step)
+
+
+def limit_step(target: float, prev: float | None, last_change: datetime | None, now: datetime,
+               max_k: float, every: timedelta) -> float:
+    """Flyt højst ``max_k`` pr. ``every`` fra forrige værdi (små ændringer løbende)."""
+    if prev is None or target == prev:
+        return target if prev is None else prev
+    if last_change is not None and now - last_change < every:
+        return prev
+    return prev + max(-max_k, min(max_k, target - prev))
+
+
 def water_target(state: str, plan_on: bool, locked_until: datetime | None,
                  locked_target: float, now: datetime, p: dict) -> int:
     b = p["varmt_vand_basis"]
@@ -282,7 +311,7 @@ def water_target(state: str, plan_on: bool, locked_until: datetime | None,
 def reason(state: str, wanted: str, prot: str, *, pause_until, energyintegral, outside,
            power, room, left_min: int, p: dict) -> str:
     txt = {
-        "fra": "Smart prisstyring er slukket – basisværdier bruges",
+        "fra": "Smart prisstyring er slukket – VRC700 røres ikke",
         "pause": f"Pauset til {pause_until}",
         "ude": "Ude/ferie – sænket temperatur",
         "billig": "Billig strøm – lagrer varme",
