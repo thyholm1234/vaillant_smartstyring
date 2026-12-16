@@ -16,6 +16,22 @@ from dataclasses import dataclass
 from datetime import datetime
 
 VIOLATION_PENALTY = 50.0   # kr pr. K uden for båndet (blød grænse så planen altid findes)
+LOAD_SLOPE = 0.2           # relativt COP-tab pr. enhed last over knækket (a priori; læres pr. anlæg)
+LOAD_KNEE = 0.45           # last (Q/qmax) hvor COP er højest; derover stiger fremløb og COP falder
+
+
+def load_factor(q: float, qmax: float, slope: float = LOAD_SLOPE, knee: float = LOAD_KNEE) -> float:
+    """Faktor på COP som funktion af belastning (1 ved og under knækket).
+
+    Feltdata fra 7 Vaillant aroTHERM+ med radiatorer (HeatpumpMonitor, ca. 13.000 timer, okt-mar):
+    sammenlignet i samme ude-/fremløbs-bin topper COP ved 35-55 % last og falder derefter med i snit
+    ca. 0,17 pr. enhed last (0,0-0,40 mellem anlæg), dvs. ca. −10 % ved fuld last. Under 35 % falder COP
+    igen (cykling). Hældningen læres pr. anlæg af ``CopLearner.load_slope``. Planen skal undgå at
+    samle varmen i få timer, hvor pumpen kører for hårdt.
+    """
+    if slope <= 0 or qmax <= 0:
+        return 1.0
+    return max(0.5, 1.0 - slope * max(0.0, q / qmax - knee))
 
 
 @dataclass(frozen=True)
@@ -62,7 +78,8 @@ def _candidates(need: float, x: float, a: float, qmin: float, qmax: float, nq: i
 
 def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, a: float,
          qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
-         step: float = 0.1, nq: int = 10) -> list[PlanStep]:
+         step: float = 0.1, nq: int = 10, load_slope: float = LOAD_SLOPE,
+         load_knee: float = LOAD_KNEE) -> list[PlanStep]:
     """Optimal plan for de givne timer. ``cap`` kWh/K, ``a`` kW/K, ``qmax``/``qmin`` kWh varme/time."""
     if not hours:
         return []
@@ -85,7 +102,7 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
             pen, xn = (xn - hi) * VIOLATION_PENALTY, hi
         elif xn < lo:
             pen, xn = (lo - xn) * VIOLATION_PENALTY, lo
-        return cost_kwh[k] * q + comfort * x * x + pen + _interp(vnext, (xn - lo) / step)
+        return cost_kwh[k] * q / load_factor(q, qmax, load_slope, load_knee) + comfort * x * x + pen + _interp(vnext, (xn - lo) / step)
 
     for k in range(N - 1, -1, -1):
         h = hours[k]
@@ -107,7 +124,7 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
             if c < best:
                 best, bq = c, q
         xn = min(max(x + (bq - h.need - a * x) / cap, lo), hi)
-        el = bq / max(h.cop, 1.0)
+        el = bq / (max(h.cop, 1.0) * load_factor(bq, qmax, load_slope, load_knee))
         out.append(PlanStep(h.start, round(x, 3), round(xn, 3), round(bq, 3), round(el, 3),
                             round(el * h.price, 3), h.price, h.cop, h.need))
         x = xn

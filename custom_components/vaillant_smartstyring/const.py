@@ -48,6 +48,7 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("cop_vaegt", "VP COP-vægt i prisstyring", 0, 100, 5, "%", 100),
     ("komfort_straf", "VP plan komfortstraf", 0, 3, 0.05, "kr/K²/t", 0.4),
     ("kwh_straf", "VP plan kWh-straf", 0, 2, 0.05, "kr/kWh", 0),
+    ("radiator_design_flow", "VP radiator dimensionerende fremløb", 30, 60, 1, "°C", 45),
     ("plan_kapacitet", "VP plan husets varmekapacitet", 2, 40, 0.5, "kWh/K", 8),
     ("plan_max_varme", "VP plan max varmeeffekt", 3, 20, 0.5, "kW", 9),
     ("plan_min_varme", "VP plan min varmeeffekt", 0.5, 5, 0.1, "kW", 1.5),

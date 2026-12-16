@@ -17,7 +17,7 @@ from homeassistant.util import dt as dt_util
 
 from . import derived as drv
 from . import backtest as bt
-from . import learning, logic, metrics, schedule
+from . import advisor, learning, logic, metrics, schedule
 from . import plan as mpc
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
                     CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_TOMORROW,
@@ -269,7 +269,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         t_air = x.get("airinlet") if x.get("airinlet") is not None else outside
         tf = x.get("flowtemp")
         if b["kompressor"] and t_air is not None and tf is not None:
-            self.cop_learner.observe(dt_s, x.get("power"), b["varmeeffekt"], t_air, tf, logic.cop_at(t_air, tf))
+            qmax = max(self.p["plan_max_varme"], 1.0)
+            load = b["varmeeffekt"] / qmax if b["varmeeffekt"] is not None else None
+            self.cop_learner.observe(dt_s, x.get("power"), b["varmeeffekt"], t_air, tf, logic.cop_at(t_air, tf), load)
         # Varmebehov: timemiddel af rumvarme, vejr og indetemperatur
         wind, cloud = self._wx_now(now)
         sun = learning.solar_index(
@@ -318,7 +320,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return dict(cap=cap, a=self.demand.theta()[0], qmax=p["plan_max_varme"], qmin=p["plan_min_varme"],
                     lo=min(p["min_rumtemp"] - p["rum_dag_basis"], -0.5),
                     hi=max(p["max_rumtemp"] - p["rum_dag_basis"], 0.5),
-                    comfort=p["komfort_straf"], kwh_pen=p["kwh_straf"])
+                    comfort=p["komfort_straf"], kwh_pen=p["kwh_straf"],
+                    load_slope=round(self.cop_learner.load_slope(), 2))
 
     def _run_backtests(self) -> None:
         """Daglig efterbetragtning af alle afsluttede døgn der endnu ikke er målt."""
@@ -433,6 +436,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cop_tillid": self.cop_learner.confidence(),
             "cop_kwh": round(self.cop_learner.kwh, 1),
             "cop_bins": len(self.cop_learner.bins),
+            "last_haeldning": self.cop_learner.load_slope(),
             "varmetab_wk": round(th[0] * 1000),
             "vind_koef": round(th[1] * 1000, 2),
             "sol_koef": round(th[2], 2),
@@ -444,6 +448,30 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "model_tillid": self.demand.confidence(),
             "timer_laert": round(self.demand.n),
         }
+
+    def _advice_outputs(self, slots: list[logic.Slot]) -> dict[str, Any]:
+        """Kurve-rådgiver: er varmekurven højere end radiatorerne behøver (se ``advisor.py``)?"""
+        out: dict[str, Any] = {k: None for k in ("overskud_k", "besparelse_kr", "besparelse_kwh", "besparelse_pct",
+                                                 "anbefalet_fmax", "anbefalet_fmin")}
+        if self.demand.confidence() < 0.3:
+            return {**out, "tekst": "Lærer husets varmebehov (mangler data)"}
+        p = self.p
+        fmin = _num(self.hass, self.raw_entity("hc1min"), 25) or 25
+        fmax = _num(self.hass, self.raw_entity("hc1max"), 55) or 55
+        prices = [s.price for s in slots]
+        res = advisor.advise(
+            a=self.demand.theta()[0], t_in=p["rum_dag_basis"], design_flow=p["radiator_design_flow"],
+            curve=self._room_flow_fn(), cop=self._cop_fn(), price=sum(prices) / len(prices) if prices else 1.0,
+            fmin=fmin, fmax=fmax, balance=p["balancetemperatur"])
+        if res is None:
+            return {**out, "tekst": "Sæt radiatorernes dimensionerende fremløb højere end rumtemperaturen"}
+        if res["besparelse_pct"] is None or res["besparelse_pct"] < 1.0:
+            text = "Kurven ligger tæt på det radiatorerne kræver"
+        else:
+            text = (f"Kurven kan sænkes ca. {res['overskud_k']} K i snit: max fremløb {fmax:.0f} → "
+                    f"{res['anbefalet_fmax']}, min {fmin:.0f} → {res['anbefalet_fmin']}. Forventet "
+                    f"besparelse ca. {res['besparelse_kr']} kr/år ({res['besparelse_pct']} % af el til varme)")
+        return {k: res[k] for k in out} | {"tekst": text}
 
     def _cop_fn(self):
         model = logic.cop_at
@@ -607,6 +635,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     {"price": cur_raw_price, "off": self._off_now})
         data["backtest"] = self._backtest_outputs()
         data["learn"] = self._learn_outputs(now, outside_now)
+        data["advice"] = self._advice_outputs(raw_slots)
         data.update(self._measure(x, raw_slots, _num(hass, self.price_entity), now))
         data["legionella_plan"] = self._legionella_plan(raw_slots, now)
         await self._small_automations(x, now, ebus_ok, data)

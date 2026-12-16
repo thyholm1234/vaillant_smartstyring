@@ -219,3 +219,11 @@ async def test_plan_view_entities_exist(hass, setup):
     assert {"sensor.vp_plan", "sensor.vp_backtest", "sensor.vp_elforbrug_malt"} <= ids
     missing = sorted(i for i in ids if hass.states.get(i) is None)
     assert not missing, missing
+
+
+async def test_advice_and_load_slope_outputs_exist(hass, setup, mqtt_mock):
+    coord = hass.data[DOMAIN][setup.entry_id]
+    adv = coord.data["advice"]
+    assert {"overskud_k", "besparelse_kr", "anbefalet_fmax", "anbefalet_fmin", "tekst"} <= set(adv)
+    assert isinstance(adv["tekst"], str) and len(adv["tekst"]) <= 255
+    assert 0.0 <= coord.data["learn"]["last_haeldning"] <= 0.6

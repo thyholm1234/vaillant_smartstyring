@@ -87,3 +87,22 @@ class BacktestTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_load_factor_shape():
+    assert P.load_factor(2.0, 9.0) == 1.0                    # under knækket: ingen straf
+    assert P.load_factor(9.0, 9.0) < P.load_factor(6.0, 9.0) < 1.0
+    assert abs(P.load_factor(9.0, 9.0) - 0.89) < 0.01        # ca. −11 % ved fuld last (feltdata)
+    assert P.load_factor(9.0, 9.0, slope=0.0) == 1.0
+
+
+def test_load_aware_plan_spreads_heat():
+    """Med belastningsafhængig COP lægges varmen på flere timer i stedet for én spids."""
+    from datetime import datetime, timedelta
+    t0 = datetime(2026, 1, 10)
+    prices = [2.0] * 8 + [0.5] * 3 + [2.0] * 13
+    hours = [P.PlanHour(t0 + timedelta(hours=i), p, 3.5, 1.2) for i, p in enumerate(prices)]
+    kw = dict(lo=-1.5, hi=2.5, cap=8, a=0.3, qmax=6.0)
+    blind = P.plan(hours, 0.0, load_slope=0.0, **kw)
+    aware = P.plan(hours, 0.0, **kw)
+    assert max(s.q for s in aware) <= max(s.q for s in blind) + 1e-9

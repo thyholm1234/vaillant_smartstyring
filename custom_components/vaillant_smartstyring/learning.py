@@ -73,17 +73,26 @@ class CopLearner:
     FORGET_KWH = 400.0    # glemmetid pr. bin i kWh el
     FORGET_GLOBAL = 2000.0
     LIMITS = (0.5, 1.6)
+    # Belastningsafhængig COP: COP falder med last over knækket (se plan.load_factor)
+    LOAD_KNEE = 0.45
+    REF_BAND = (0.35, 0.55)   # reference: sweet spot (under 35 % cykler pumpen og COP falder igen)
+    SLOPE_PRIOR = 0.2     # feltdata (7 aroTHERM+, 13.000 timer): i snit 0,17, spredning 0,0-0,40
+    SLOPE_PRIOR_W = 3.0   # a priori-vægt i kWh·last² (≈ 30 kWh el ved last 0,7)
+    SLOPE_LIMITS = (0.0, 0.6)
+    MIN_LOW_KWH = 2.0     # lavlast-reference (el) før højlast-målinger bruges
 
     def __init__(self) -> None:
         self.bins: dict[str, list[float]] = {}   # nøgle → [el, varme, modelvarme]
         self.glob: list[float] = [0.0, 0.0, 0.0]
+        self.low: dict[str, list[float]] = {}    # som bins, kun timer/målinger ved lav last
+        self.slope_acc: list[float] = [0.0, 0.0]   # [Σ el·e², Σ el·e·tab], e = last − knæk
 
     @classmethod
     def key(cls, t_out: float, t_flow: float) -> str:
         return f"{round(t_out / cls.BIN_T) * cls.BIN_T:g}|{round(t_flow / cls.BIN_F) * cls.BIN_F:g}"
 
     def observe(self, dt_s: float, el_kw: float | None, heat_kw: float | None, t_out: float | None,
-                t_flow: float | None, model_cop: float) -> bool:
+                t_flow: float | None, model_cop: float, load: float | None = None) -> bool:
         """Registrér en måling. Afviser opstart/afrimning/urealistiske værdier. True hvis brugt."""
         if None in (el_kw, heat_kw, t_out, t_flow) or not 0 < dt_s <= 600:
             return False
@@ -94,7 +103,37 @@ class CopLearner:
                          (self.glob, self.FORGET_GLOBAL)):
             d = math.exp(-el / tau)
             acc[0], acc[1], acc[2] = acc[0] * d + el, acc[1] * d + heat, acc[2] * d + el * model_cop
+        if load is not None:
+            self._observe_load(self.key(t_out, t_flow), el, heat, model_cop, load)
         return True
+
+    def _observe_load(self, key: str, el: float, heat: float, model_cop: float, load: float) -> None:
+        """Lær hvor meget COP falder pr. enhed last over knækket, målt mod samme bin ved lav last."""
+        d = math.exp(-el / self.FORGET_GLOBAL)
+        self.slope_acc[0] *= d
+        self.slope_acc[1] *= d
+        if self.REF_BAND[0] <= load <= self.REF_BAND[1]:
+            low = self.low.setdefault(key, [0.0, 0.0, 0.0])
+            f = math.exp(-el / self.FORGET_KWH)
+            low[0], low[1], low[2] = low[0] * f + el, low[1] * f + heat, low[2] * f + el * model_cop
+            return
+        if load <= self.REF_BAND[1]:
+            return
+        low = self.low.get(key)
+        if low is None or low[0] < self.MIN_LOW_KWH or low[2] <= 0:
+            return
+        g = low[1] / low[2]                              # målt/model ved lav last i samme bin
+        loss = 1 - (heat / (el * model_cop)) / g          # relativt COP-tab ved denne last
+        e = min(load, 1.2) - self.LOAD_KNEE
+        self.slope_acc[0] += el * e * e
+        self.slope_acc[1] += el * e * max(-0.5, min(loss, 0.8))
+
+    def load_slope(self) -> float:
+        """Lært relativt COP-tab pr. enhed last over knækket (a priori 0,3 trækkes mod data); lavlast under referencebåndet ignoreres (cykling)."""
+        sxx, sxy = self.slope_acc
+        w = self.SLOPE_PRIOR_W
+        s = (sxy + w * self.SLOPE_PRIOR) / (sxx + w)
+        return round(min(max(s, self.SLOPE_LIMITS[0]), self.SLOPE_LIMITS[1]), 3)
 
     def _ratio(self, acc: list[float], prior: float) -> float:
         return min(max((acc[1] + self.PRIOR_KWH * prior) / (acc[2] + self.PRIOR_KWH), self.LIMITS[0]), self.LIMITS[1])
@@ -120,13 +159,19 @@ class CopLearner:
 
     def dump(self) -> dict:
         return {"bins": {k: [round(v, 4) for v in a] for k, a in self.bins.items()},
-                "glob": [round(v, 4) for v in self.glob]}
+                "glob": [round(v, 4) for v in self.glob],
+                "low": {k: [round(v, 4) for v in a] for k, a in self.low.items()},
+                "slope": [round(v, 5) for v in self.slope_acc]}
 
     def load(self, d: dict) -> None:
         self.bins = {k: [float(x) for x in a] for k, a in (d.get("bins") or {}).items() if len(a) == 3}
         g = d.get("glob")
         if g and len(g) == 3:
             self.glob = [float(x) for x in g]
+        self.low = {k: [float(x) for x in a] for k, a in (d.get("low") or {}).items() if len(a) == 3}
+        sl = d.get("slope")
+        if sl and len(sl) == 2:
+            self.slope_acc = [float(x) for x in sl]
 
 
 # --------------------------------------------------------------------------
