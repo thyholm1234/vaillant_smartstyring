@@ -73,7 +73,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 85 tests: ren logik + integration i HA-kerne
+pytest            # 86 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens

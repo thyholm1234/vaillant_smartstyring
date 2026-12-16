@@ -17,7 +17,9 @@ from . import plan as P
 
 
 def day_backtest(rows: list[dict], *, cap: float, a: float, qmax: float, lo: float, hi: float,
-                 comfort: float = 0.4, kwh_pen: float = 0.0, load_slope: float = P.LOAD_SLOPE) -> dict | None:
+                 comfort: float = 0.4, kwh_pen: float = 0.0, load_slope: float = P.LOAD_SLOPE,
+                 rc: dict | None = None) -> dict | None:
+    """``rc`` = {ca, h, cm} (se ``house.py``): det ideelle loft regnes da med 2-knude-modellen som planlæggeren bruger."""
     rows = [r for r in rows if None not in (r.get("q"), r.get("need"), r.get("cop"), r.get("price"))]
     need = sum(r["need"] for r in rows)
     q_act = sum(r["q"] for r in rows)
@@ -28,7 +30,12 @@ def day_backtest(rows: list[dict], *, cap: float, a: float, qmax: float, lo: flo
     base_cpk = sum(r["need"] * ci / lf(r["need"]) for r, ci in zip(rows, c)) / need
     act_cpk = sum(r["q"] * ci / lf(r["q"]) for r, ci in zip(rows, c)) / q_act
     hours = [P.PlanHour(r.get("start"), r["price"], r["cop"], r["need"]) for r in rows]
-    steps = P.plan(hours, 0.0, lo=lo, hi=hi, cap=cap, a=a, qmax=qmax, comfort=comfort, kwh_pen=kwh_pen, load_slope=load_slope)
+    if rc:
+        steps = P.plan_rc(hours, 0.0, 0.0, lo=lo, hi=hi, a=a, ca=rc["ca"], cm=rc["cm"], h=rc["h"], qmax=qmax,
+                          comfort=comfort, kwh_pen=kwh_pen, load_slope=load_slope)
+    else:
+        steps = P.plan(hours, 0.0, lo=lo, hi=hi, cap=cap, a=a, qmax=qmax, comfort=comfort, kwh_pen=kwh_pen,
+                       load_slope=load_slope)
     q_ideal = sum(s.q for s in steps)
     ideal_cpk = (sum(s.q * ci / lf(s.q) for s, ci in zip(steps, c)) / q_ideal) if q_ideal > 0.5 else base_cpk
     ideal_cpk = min(ideal_cpk, base_cpk)    # planen kan aldrig være dårligere end ingen flytning

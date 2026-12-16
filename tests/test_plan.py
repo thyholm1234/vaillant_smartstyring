@@ -106,3 +106,17 @@ def test_load_aware_plan_spreads_heat():
     blind = P.plan(hours, 0.0, load_slope=0.0, **kw)
     aware = P.plan(hours, 0.0, **kw)
     assert max(s.q for s in aware) <= max(s.q for s in blind) + 1e-9
+
+
+class BacktestRcTests(unittest.TestCase):
+    def test_two_node_backtest_runs_and_is_bounded(self):
+        prices = [0.5] * 6 + [2.0] * 6 + [0.6] * 6 + [1.5] * 6
+        rows = [{"start": NOW + timedelta(hours=i), "q": 3.0, "need": 3.0, "cop": 3.5, "price": p}
+                for i, p in enumerate(prices)]
+        kw = dict(cap=8.0, a=0.3, qmax=9.0, lo=-2.0, hi=3.0)
+        one = B.day_backtest(rows, **kw)
+        two = B.day_backtest(rows, rc={"ca": 1.5, "h": 1.0, "cm": 8.0}, **kw)
+        for r in (one, two):
+            self.assertLessEqual(r["ideal_kr"], r["base_kr"])
+            self.assertEqual(r["actual_kr"], r["base_kr"])
+        self.assertLess(two["ideal_kr"], two["base_kr"])

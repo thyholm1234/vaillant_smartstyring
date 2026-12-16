@@ -361,6 +361,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 by_day.setdefault(day.isoformat(), []).append(r)
         pp = self._plan_params()
         pp.pop("qmin", None)
+        if self.rc and self.rc.get("two"):
+            pp["rc"] = self.rc
         for day, rows in sorted(by_day.items()):
             res = bt.day_backtest(sorted(rows, key=lambda r: r["i"]), **pp)
             if res:
