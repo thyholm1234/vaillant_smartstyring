@@ -1,0 +1,142 @@
+import importlib, importlib.util, math, random, sys, types, unittest
+from datetime import datetime, timedelta, timezone
+
+PKG = "custom_components/vaillant_smartstyring"
+pkg = sys.modules.get("vs") or types.ModuleType("vs")
+pkg.__path__ = [PKG]; sys.modules["vs"] = pkg
+H = importlib.import_module("vs.house")
+P = importlib.import_module("vs.plan")
+sys.modules.setdefault("house", H)
+spec = importlib.util.spec_from_file_location("learning_t", f"{PKG}/learning.py")
+LR = importlib.util.module_from_spec(spec); sys.modules["learning_t"] = LR; spec.loader.exec_module(LR)
+NOW = datetime(2026, 12, 14, 0, 0, tzinfo=timezone.utc)
+
+
+def rows_from(ca, h, cm, a, n=300, noise=0.03, seed=1):
+    """Syntetiske timedata fra en kendt 2-knude model med varierende varmetilførsel."""
+    rnd = random.Random(seed)
+    phi, gam = H.matrices(ca, cm, h, a)
+    xa = xm = 0.0
+    rows = []
+    for i in range(n):
+        u = 2.0 * math.sin(i / 3.0) + rnd.uniform(-1, 1)          # Q − behov [kW]
+        xa_new = H.simulate(phi, gam, xa, xm, [u])[0]
+        f00, f01, f10, f11 = phi
+        xm = f10 * xa + f11 * xm + gam[1] * u
+        rows.append({"i": i, "q": 3.0 + u, "need": 3.0, "x": xa + rnd.gauss(0, noise)})
+        xa = xa_new
+    return rows
+
+
+class HouseTests(unittest.TestCase):
+    def test_steady_state_is_zero(self):
+        phi, gam = H.matrices(1.5, 8.0, 1.0, 0.3)
+        self.assertEqual(H.simulate(phi, gam, 0.0, 0.0, [0.0] * 5), [0.0] * 5)
+
+    def test_step_response_lags_and_conserves_energy(self):
+        phi, gam = H.matrices(1.5, 8.0, 1.0, 0.3)
+        xs = H.simulate(phi, gam, 0.0, 0.0, [2.0] * 12)
+        self.assertTrue(all(b > a for a, b in zip(xs, xs[1:])))
+        # kort efter trinnet er luften bagud i forhold til en enkelt kapacitet (2/8 = 0,25 K i første time)
+        self.assertLess(xs[0], 0.25)
+
+    def test_stable_for_stiff_parameters(self):
+        phi, gam = H.matrices(0.8, 8.0, 4.0, 0.5)
+        xs = H.simulate(phi, gam, 1.0, 1.0, [0.0] * 48)
+        self.assertTrue(all(abs(x) < 1.5 for x in xs))
+
+    def test_fit_picks_two_node_when_data_has_lag(self):
+        fit = H.fit(rows_from(1.5, 1.0, 8.0, 0.3), a=0.3, cap=8.0)
+        self.assertTrue(fit["two"])
+        self.assertGreater(fit["gain"], H.MIN_GAIN)
+
+    def test_fit_keeps_single_node_for_single_node_data(self):
+        rnd = random.Random(2)
+        x, rows = 0.0, []
+        for i in range(300):
+            u = 2.0 * math.sin(i / 3.0) + rnd.uniform(-1, 1)
+            rows.append({"i": i, "q": 3.0 + u, "need": 3.0, "x": x + rnd.gauss(0, 0.03)})
+            x = x + (u - 0.3 * x) / 8.0
+        fit = H.fit(rows, a=0.3, cap=8.0)
+        self.assertFalse(fit["two"])
+
+    def test_fit_needs_enough_data(self):
+        self.assertIsNone(H.fit(rows_from(1.5, 1.0, 8.0, 0.3, n=20), a=0.3, cap=8.0))
+
+
+def hrs(prices, need=3.0, cop=3.5):
+    return [P.PlanHour(NOW + timedelta(hours=i), p, cop, need) for i, p in enumerate(prices)]
+
+
+KW = dict(lo=-2.0, hi=3.0, a=0.3, ca=1.5, cm=8.0, h=1.0, qmax=9.0)
+
+
+class PlanRcTests(unittest.TestCase):
+    def test_flat_price_holds_and_stays_in_band(self):
+        st = P.plan_rc(hrs([1.0] * 24), 0.0, 0.0, **KW)
+        self.assertEqual(len(st), 24)
+        self.assertTrue(all(-2.0 - 1e-6 <= s.x_end <= 3.0 + 1e-6 for s in st))
+        self.assertLess(abs(st[-1].x_end), 1.0)
+
+    def test_preheats_before_price_spike(self):
+        prices = [0.5] * 10 + [3.0] * 4 + [0.5] * 10
+        st = P.plan_rc(hrs(prices), 0.0, 0.0, **KW)
+        spike = sum(s.q for s in st[10:14])
+        flat = sum(s.need for s in st[10:14])
+        self.assertLess(spike, flat)                      # skruer ned i toppen
+        stored = max(1.5 * s.x_end + 8.0 * s.xm_end for s in st[:10])   # lagret varme i luft + masse [kWh]
+        self.assertGreater(stored, 3.0)                # og forvarmer før
+
+    def test_cost_not_worse_than_holding(self):
+        prices = [1.0, 0.4, 0.4, 0.4, 1.6, 1.8, 1.6, 0.5] * 3
+        st = P.plan_rc(hrs(prices), 0.0, 0.0, **KW)
+        hold = sum(s.need / s.cop * s.price for s in st)
+        self.assertLess(sum(s.cost for s in st), hold)
+
+    def test_xm_reported(self):
+        st = P.plan_rc(hrs([0.5] * 6 + [2.0] * 6), 0.0, 0.0, **KW)
+        self.assertTrue(any(abs(s.xm_end) > 0.01 for s in st))
+
+
+class TankTests(unittest.TestCase):
+    def _run(self, k=0.012, rate=9.0, kwh_k=0.5, hours=48):
+        t = LR.TankLearner()
+        ts, T = 0.0, 50.0
+        heating_until = 0.0
+        for m in range(hours * 60):
+            ts += 60
+            heating = (m % 600) < 40 and T < 54
+            dT = (rate if heating else 0.0) * 60 / 3600 - k * (T - 18) * 60 / 3600
+            T += dT
+            t.observe(ts, round(T * 2) / 2, heating, (kwh_k * rate) if heating else 0.0)
+        return t
+
+    def test_learns_loss_rate_and_el(self):
+        t = self._run()
+        self.assertAlmostEqual(t.k(0.4), 0.012, delta=0.003)
+        self.assertAlmostEqual(t.loss(0.4, 48.0), 0.012 * 30, delta=0.1)
+        self.assertAlmostEqual(t.rate(8.5, 0.4), 9.0, delta=1.5)
+        self.assertAlmostEqual(t.kwh_per_k(0.65), 0.5, delta=0.1)
+        self.assertGreater(t.confidence(), 0.5)
+
+    def test_prior_without_data(self):
+        t = LR.TankLearner()
+        self.assertAlmostEqual(t.loss(0.4, 48.0), 0.4, places=2)
+        self.assertEqual(t.rate(8.5, 0.4), 8.5)
+        self.assertEqual(t.kwh_per_k(0.65), 0.65)
+        self.assertEqual(t.confidence(), 0.0)
+
+    def test_draw_events_ignored(self):
+        t = LR.TankLearner()
+        ts = 0.0
+        for T in (50, 44, 40, 38):          # tapning: >2,5 K/h
+            ts += 60
+            t.observe(ts, T, False, 0.0)
+        self.assertEqual(t.n_idle, 0.0 + t.n_idle * 0)   # ingen hvilemåling bogført
+        self.assertEqual(t.idle[0], 0.0)
+
+    def test_roundtrip(self):
+        t = self._run(hours=6)
+        u = LR.TankLearner()
+        u.load(t.dump())
+        self.assertEqual(u.dump(), t.dump())

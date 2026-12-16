@@ -278,6 +278,115 @@ class DemandLearner:
 
 
 # --------------------------------------------------------------------------
+# Varmtvandsbeholder: afkøling, opvarmningshastighed og el pr. grad
+# --------------------------------------------------------------------------
+class TankLearner:
+    """Lærer beholderens egenskaber af følerens minuttal (kun målinger, ingen indstillinger).
+
+    * afkøling:   ``k`` [1/h] i ``dT/dt = −k·(T − T_rum)`` målt i hvile (ingen opvarmning, ingen tapning);
+                  ``loss(T)`` giver K/h ved temperaturen T.
+    * hastighed:  opvarmning [K/h] over afkølingen, mens kompressoren varmer vand.
+    * el pr. K:   kWh el pr. grad beholderen stiger (inkl. at holde tabet), mens der varmes.
+    Alle tre trækkes mod de indstillede værdier (a priori) og ud af dem efterhånden som data kommer.
+    """
+    T_ROOM = 18.0
+    FORGET = 0.995          # pr. målt time
+    PRIOR_H = 12.0          # timers a priori-vægt (hvile) / 1,5 time (opvarmning)
+    MAX_RATE = 2.5          # K/h: hurtigere fald i hvile er tapning, ikke tab
+
+    def __init__(self) -> None:
+        self.idle = [0.0, 0.0]      # Σ(−ΔT) · , Σ(dt·(T−T_rum))  (til k)
+        self.heat = [0.0, 0.0, 0.0, 0.0]   # Σ ΔT, Σ dt[h], Σ el[kWh], Σ k·(T−Troom)·dt (tab under opvarmning)
+        self.n_idle = 0.0
+        self.n_heat = 0.0
+        self._prev: tuple[float, float] | None = None   # (ts, T)
+        self._anchor: list[float] | None = None         # [ts, T, Σ(T−T_rum)·h] ved start af hvilevindue
+
+    WINDOW_S = 2700         # hvilemåling over mindst 45 min (følerens opløsning er 0,5 K)
+
+    def observe(self, ts: float, temp: float | None, heating: bool, power_kw: float | None, draw: bool = False) -> None:
+        prev, self._prev = self._prev, ((ts, temp) if temp is not None else None)
+        if prev is None or temp is None:
+            self._anchor = None
+            return
+        dt = ts - prev[0]
+        if not 20 <= dt <= 900:
+            self._anchor = None
+            return
+        h = dt / 3600
+        d = temp - prev[1]
+        f = self.FORGET ** h
+        self.idle = [v * f for v in self.idle]
+        self.heat = [v * f for v in self.heat]
+        self.n_idle *= f
+        self.n_heat *= f
+        tm = (temp + prev[1]) / 2 - self.T_ROOM
+        if heating:
+            self._anchor = None
+            self.heat[0] += d
+            self.heat[1] += h
+            self.heat[2] += (power_kw or 0.0) * h
+            self.heat[3] += tm * h
+            self.n_heat += h
+            return
+        if draw or temp < self.T_ROOM + 10:
+            self._anchor = None
+            return
+        if self._anchor is None:
+            self._anchor = [prev[0], prev[1], 0.0]
+        self._anchor[2] += tm * h
+        t0, T0, tmh = self._anchor
+        if ts - t0 >= self.WINDOW_S:
+            hh = (ts - t0) / 3600
+            drop = T0 - temp
+            if -0.6 <= drop and drop / hh <= self.MAX_RATE:    # hurtigere fald = tapning, stigning = støj/varme udefra
+                self.idle[0] += max(drop, 0.0)
+                self.idle[1] += tmh
+                self.n_idle += hh
+            self._anchor = None
+
+    def k(self, prior_loss: float, t_ref: float = 48.0) -> float:
+        """Afkølingskoefficient [1/h]; a priori = indstillet afkøling [K/h] ved ``t_ref``, vægtet som PRIOR_H timer."""
+        span = max(t_ref - self.T_ROOM, 5.0)
+        return (self.idle[0] + self.PRIOR_H * prior_loss) / (self.idle[1] + self.PRIOR_H * span)
+
+    def loss(self, prior_loss: float, t: float = 48.0, t_ref: float = 48.0) -> float:
+        """K/h ved temperaturen ``t``."""
+        return min(max(self.k(prior_loss, t_ref) * max(t - self.T_ROOM, 0.0), 0.05), 2.0)
+
+    def rate(self, prior_rate: float, prior_loss: float) -> float:
+        """Opvarmningshastighed [K/h] (brutto, dvs. inklusive det der går til tab)."""
+        net = self.heat[0] / self.heat[1] if self.heat[1] > 0.2 else None
+        if net is None:
+            return prior_rate
+        gross = net + self.k(prior_loss) * self.heat[3] / self.heat[1]
+        w = self.heat[1] / (self.heat[1] + 1.5)
+        return min(max(w * gross + (1 - w) * prior_rate, 2.0), 30.0)
+
+    def kwh_per_k(self, prior: float) -> float:
+        if self.heat[0] < 1.0 or self.heat[2] <= 0:
+            return prior
+        meas = self.heat[2] / self.heat[0]
+        w = self.heat[0] / (self.heat[0] + 15.0)      # 15 K (≈ 2 opvarmninger) før målingen vejer lige med a priori
+        return min(max(w * meas + (1 - w) * prior, 0.1), 2.0)
+
+    def confidence(self) -> float:
+        return round(min(self.n_idle / (self.n_idle + self.PRIOR_H), self.n_heat / (self.n_heat + 1.5)), 2)
+
+    def dump(self) -> dict:
+        return {"idle": self.idle, "heat": self.heat, "ni": self.n_idle, "nh": self.n_heat}
+
+    def load(self, d: dict) -> None:
+        try:
+            idle, heat = [float(v) for v in d["idle"]], [float(v) for v in d["heat"]]
+            if len(idle) == 2 and len(heat) == 4:
+                self.idle, self.heat = idle, heat
+                self.n_idle, self.n_heat = float(d.get("ni", 0)), float(d.get("nh", 0))
+        except (KeyError, TypeError, ValueError):
+            pass
+
+
+# --------------------------------------------------------------------------
 # Elprisens døgnprofil (til timer uden kendt pris)
 # --------------------------------------------------------------------------
 class PriceProfile:

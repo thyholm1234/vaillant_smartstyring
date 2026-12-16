@@ -234,3 +234,19 @@ async def test_advice_and_load_slope_outputs_exist(hass, setup, mqtt_mock):
     assert {"overskud_k", "besparelse_kr", "anbefalet_fmax", "anbefalet_fmin", "tekst"} <= set(adv)
     assert isinstance(adv["tekst"], str) and len(adv["tekst"]) <= 255
     assert 0.0 <= coord.data["learn"]["last_haeldning"] <= 0.6
+
+
+async def test_two_node_plan_and_tank_outputs(hass, setup, mqtt_mock):
+    coord = hass.data[DOMAIN][setup.entry_id]
+    await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_brug_vrc_rumfoeler"}, blocking=True)
+    coord.rc = {"two": True, "ca": 1.5, "h": 1.0, "cm": 8.0, "cap1": 8.0, "gain": 0.4, "windows": 40}
+    await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert coord.plan_steps and any(s.xm_end != 0.0 for s in coord.plan_steps)
+    pp = coord._plan_params()
+    assert all(pp["lo"] - 1e-6 <= s.x_end <= pp["hi"] + 1e-6 for s in coord.plan_steps)
+    st = hass.states
+    assert st.get("sensor.vp_laering_husmodel").state == "2-knude"
+    assert float(st.get("sensor.vp_laering_vand_afkoling").state) > 0
+    assert st.get("sensor.vp_laering_vand_tillid") is not None

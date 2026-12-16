@@ -17,7 +17,7 @@ from homeassistant.util import dt as dt_util
 
 from . import derived as drv
 from . import backtest as bt
-from . import advisor, learning, logic, metrics, schedule
+from . import advisor, house, learning, logic, metrics, schedule
 from . import plan as mpc
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
                     CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_TOMORROW,
@@ -83,6 +83,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.plan_steps: list[mpc.PlanStep] = []
         self._plan_key: tuple | None = None
         self._plan_x0: float = 0.0
+        self._plan_xm0: float | None = None      # massens afvigelse (2-knude-modellen)
+        self.tank = learning.TankLearner()
+        self.rc: dict | None = None               # senest tilpassede husmodel (house.fit)
+        self._rc_idx = 0
         self._off_now: float = 0.0
         self.history: list[dict] = []     # afsluttede timer (til backtest)
         self.bt_days: list[dict] = []
@@ -149,6 +153,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.cop_learner.load(sv.get("cop_learner") or {})
         self.demand.load(sv.get("demand") or {})
         self.price_profile.load(sv.get("price_profile") or {})
+        self.tank.load(sv.get("tank") or {})
+        self.rc = sv.get("rc") or None
+        self._rc_idx = int(sv.get("rc_idx") or 0)
         self.history = list(sv.get("history") or [])
         self.bt_days = list(sv.get("bt_days") or [])
         for grp, objs in (("integrators", self.integrators), ("periods", self.periods)):
@@ -194,6 +201,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "leg_last": iso(self.leg_last), "leg_attempt": iso(self.leg_attempt),
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
+            "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
             "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:],
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
@@ -274,6 +282,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             qmax = max(self.p["plan_max_varme"], 1.0)
             load = b["varmeeffekt"] / qmax if b["varmeeffekt"] is not None else None
             self.cop_learner.observe(dt_s, x.get("power"), b["varmeeffekt"], t_air, tf, logic.cop_at(t_air, tf), load)
+        # Varmtvandsbeholder: afkøling i hvile, hastighed og el pr. K under opvarmning
+        hwc_heat = bool(b["kompressor"]) and not (x.get("status") or "").startswith("heat_")
+        self.tank.observe(ts, x.get("storage"), hwc_heat, x.get("power"))
         # Varmebehov: timemiddel af rumvarme, vejr og indetemperatur
         wind, cloud = self._wx_now(now)
         sun = learning.solar_index(
@@ -310,9 +321,23 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         clean = d.get("hwc", 0) <= 0.15 and d.get("q") is not None
         self.history.append({"i": idx, "q": round(d["q"], 3) if clean else None, "need": round(d["need"], 3),
                              "cop": round(d["cope"], 2), "price": round(d["price"], 4),
-                             "off": round(d.get("off", 0.0), 2)})
+                             "off": round(d.get("off", 0.0), 2),
+                             "x": round(d["room"] - d["tin"], 2) if d.get("room") is not None else None})
         self.history = self.history[-24 * 40:]
         self._run_backtests()
+        if idx - self._rc_idx >= 24 and sum(1 for r in self.history if r.get("x") is not None) >= 80:
+            self._rc_idx = idx
+            fit = house.fit(self.history, self.demand.theta()[0], self._plan_params()["cap"])
+            if fit:
+                self.rc = fit
+
+    def _tank_params(self) -> dict:
+        """Beholderens lærte værdier i stedet for de indstillede (de indstillede er a priori)."""
+        p = self.p
+        t = p["varmt_vand_basis"] + 2
+        return {"vand_afkoling": round(self.tank.loss(p["vand_afkoling"], t), 3),
+                "vand_opvarmning": round(self.tank.rate(p["vand_opvarmning"], p["vand_afkoling"]), 2),
+                "vand_kwh_pr_k": round(self.tank.kwh_per_k(p["vand_kwh_pr_k"]), 3)}
 
     def _plan_params(self) -> dict:
         p = self.p
@@ -396,11 +421,21 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return []
         pp = self._plan_params()
         x0 = (room - self._tin_set(now)) if room is not None else self._plan_x0
-        key = (now.timestamp() // 900, round(x0, 1), tuple(sorted(pp.items())), len(hours), hours[0].price)
+        rc = self.rc if (self.rc and self.rc.get("two") and room is not None) else None
+        xm0 = x0
+        if rc and self._plan_xm0 is not None:
+            xm0 = self._plan_xm0 + 0.5 * (x0 - self._plan_x0)
+        key = (now.timestamp() // 900, round(x0, 1), round(xm0, 1), tuple(sorted(pp.items())), len(hours),
+               hours[0].price, rc and (rc["ca"], rc["h"], rc["cm"]))
         if key == self._plan_key and self.plan_steps:
             return self.plan_steps
-        self.plan_steps = await self.hass.async_add_executor_job(
-            lambda: mpc.plan(hours, x0, **pp))
+        if rc:
+            kw = {k: v for k, v in pp.items() if k != "cap"}
+            self.plan_steps = await self.hass.async_add_executor_job(
+                lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], **kw))
+        else:
+            self.plan_steps = await self.hass.async_add_executor_job(
+                lambda: mpc.plan(hours, x0, **pp))
         self._plan_key = key
         return self.plan_steps
 
@@ -450,6 +485,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cop_kwh": round(self.cop_learner.kwh, 1),
             "cop_bins": len(self.cop_learner.bins),
             "last_haeldning": self.cop_learner.load_slope(),
+            "vand_afkoling_l": self._tank_params()["vand_afkoling"],
+            "vand_opvarmning_l": self._tank_params()["vand_opvarmning"],
+            "vand_kwh_pr_k_l": self._tank_params()["vand_kwh_pr_k"],
+            "vand_tillid": self.tank.confidence(),
+            "husmodel": ("2-knude" if self.rc and self.rc.get("two") else "1-knude") if self.rc else "ikke tilpasset",
+            "husmodel_gevinst": round(100 * self.rc["gain"], 1) if self.rc else None,
+            "luft_kapacitet": self.rc["ca"] if self.rc else None,
+            "luft_kobling": self.rc["h"] if self.rc else None,
             "varmetab_wk": round(th[0] * 1000),
             "vind_koef": round(th[1] * 1000, 2),
             "sol_koef": round(th[2], 2),
@@ -609,6 +652,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 prev = [s for s in self.plan_steps if s.start == hour_key - timedelta(hours=1)]
                 if prev:
                     self._plan_x0 = prev[0].x_end
+                    self._plan_xm0 = prev[0].xm_end if self.rc and self.rc.get("two") else None
                 self._plan_hour = hour_key
             steps = await self._make_plan(now, raw_slots, outside_now, self._room_measured())
             got = self._plan_offset(now) if steps else None
@@ -625,7 +669,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for key, tk in (("vand_frist_1", "vand_frist_1_temp"), ("vand_frist_2", "vand_frist_2_temp")):
             hh, mm = (int(x) for x in self.times[key].split(":")[:2])
             deadlines.append((hh, mm, p[tk]))
-        plan = logic.water_plan(dhw_slots, now, _num(hass, self.e("hwcstoragetemp"), 45) or 45, deadlines, p)
+        pw = {**p, **self._tank_params()}
+        plan = logic.water_plan(dhw_slots, now, _num(hass, self.e("hwcstoragetemp"), 45) or 45, deadlines, pw)
         block_start = logic.cheapest_block(dhw_slots, now, p["vand_blok_timer"])
 
         left = int(p["min_tid_i_tilstand"] - age / 60)
@@ -985,6 +1030,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---- selvlæring ---------------------------------------------------------------------
     async def async_learning_reset(self) -> None:
         self.cop_learner, self.demand = learning.CopLearner(), learning.DemandLearner()
+        self.tank, self.rc, self._plan_xm0 = learning.TankLearner(), None, None
         self._hour, self._prev_room = learning.HourAccumulator(), None
         await self._save()
         await self.async_refresh()
