@@ -19,13 +19,16 @@ SENSORS = [
     ("target_night", "VP mål rum nat", "°C", SensorDeviceClass.TEMPERATURE),
     ("target_water", "VP mål varmt vand", "°C", SensorDeviceClass.TEMPERATURE),
     ("next_dear", "VP næste dyre periode", None, SensorDeviceClass.TIMESTAMP),
-    ("next_dear_avg", "VP næste dyre periode snitpris", "kr/kWh", None),
+    ("next_dear_avg", "VP næste dyre periode snitpris", "DKK/kWh", None),
     ("forvarm_ratio", "VP forvarm prisforhold", "x", None),
     ("forecast_min", "VP prognose min", "°C", SensorDeviceClass.TEMPERATURE),
     ("water_plan", "VP vand plan", None, None),
     ("cheapest_block", "VP billigste vandblok start", None, SensorDeviceClass.TIMESTAMP),
     ("pause_until", "VP pause til", None, SensorDeviceClass.TIMESTAMP),
 ]
+# talværdier med langtidsstatistik (som de tidligere skabelonsensorer)
+SENSOR_MEASURED = {"rank", "target_day", "target_night", "target_water", "next_dear_avg", "forvarm_ratio",
+                   "forecast_min"}
 
 
 M, TS = SensorStateClass.MEASUREMENT, SensorDeviceClass.TIMESTAMP
@@ -208,6 +211,8 @@ class VSensor(VaillantEntity, SensorEntity):
         self._key = key
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = dc
+        if key in SENSOR_MEASURED:
+            self._attr_state_class = SensorStateClass.MEASUREMENT
 
     @property
     def native_value(self):
