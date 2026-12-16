@@ -129,9 +129,12 @@ async def async_setup_entry(hass, entry, async_add_entities):
     c = hass.data[DOMAIN][entry.entry_id]
     ents: list = [VSensor(c, *s) for s in SENSORS]
     ents += [VMeasured(c, sec, k, n, u, dc, sc) for sec, k, n, u, dc, sc in MEASURED]
-    ents += [VMeter(c, "integrators", k, n, u, dc, "total_increasing") for k, n, _s, dc, u in INTEGRATORS]
-    ents += [VMeter(c, "periods", k, n, u, dc, "total_increasing" if dc else SensorStateClass.TOTAL)
-             for k, n, _c, _s, dc, u in PERIODS]
+    # state_class som de tidligere hjælpere (integration: total; utility_meter: total_increasing,
+    # dog total + last_reset for beløb), så langtidsstatistikken fortsætter efter migrering
+    ents += [VMeter(c, "integrators", k, n, u, dc, SensorStateClass.TOTAL) for k, n, _s, dc, u in INTEGRATORS]
+    ents += [VMeter(c, "periods", k, n, u, dc,
+                    SensorStateClass.TOTAL if dc == "monetary" else SensorStateClass.TOTAL_INCREASING, cycle=cyc)
+             for k, n, cyc, _s, dc, u in PERIODS]
     for k, n, _h, _s, kind, u in WINDOWS:
         ents.append(VMeter(c, "windows", k, n, u, None, M, sub="mean" if kind == "mean" else "change"))
     ents.append(VPlan(c))
@@ -165,9 +168,9 @@ class VMeasured(VaillantEntity, SensorEntity):
 
 class VMeter(VaillantEntity, SensorEntity):
     _ent_domain = "sensor"
-    def __init__(self, coordinator, section, key, name, unit, dc, sc, sub=None) -> None:
+    def __init__(self, coordinator, section, key, name, unit, dc, sc, sub=None, cycle=None) -> None:
         super().__init__(coordinator, f"mt_{key}", name)
-        self._sec, self._key, self._sub = section, key, sub
+        self._sec, self._key, self._sub, self._cycle = section, key, sub, cycle
         self._attr_native_unit_of_measurement, self._attr_device_class, self._attr_state_class = unit, _dc(dc), _sc(sc)
 
     @property
@@ -176,6 +179,19 @@ class VMeter(VaillantEntity, SensorEntity):
         if self._sub and isinstance(v, dict):
             v = v.get(self._sub)
         return round(v, 3) if isinstance(v, float) else v
+
+    @property
+    def last_reset(self):
+        """Periodens start (kun for state_class total, som utility_meter)."""
+        if self._cycle is None or self._attr_state_class != SensorStateClass.TOTAL:
+            return None
+        n = dt_util.now()
+        start = n.replace(hour=0, minute=0, second=0, microsecond=0)
+        if self._cycle in ("monthly", "yearly"):
+            start = start.replace(day=1)
+        if self._cycle == "yearly":
+            start = start.replace(month=1)
+        return dt_util.as_utc(start)
 
     @property
     def extra_state_attributes(self):

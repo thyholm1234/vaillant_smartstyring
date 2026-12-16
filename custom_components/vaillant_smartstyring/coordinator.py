@@ -14,6 +14,7 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
+from homeassistant.util import slugify
 
 from . import derived as drv
 from . import backtest as bt
@@ -156,6 +157,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if sv.get("seeded"):
             self._seed.clear()
         self._fresh = not sv            # intet gemt endnu: første start (gammelt setup kan importeres)
+        self.fresh_for_history = False
         if sv.get("ctrl_since"):
             self.ctrl_since = dt_util.parse_datetime(sv["ctrl_since"])
         self.pump_card = {int(k): float(v) for k, v in (sv.get("pump_card") or {}).items()}
@@ -888,6 +890,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._fresh:
             return 0
         self._fresh = False
+        self.fresh_for_history = True
 
         def get(eid: str) -> str | None:
             st = self.hass.states.get(eid)
@@ -911,6 +914,62 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         n = sum(len(v) for v in got.values())
         if n:
             _LOGGER.warning("Importerede %d værdier fra det gamle vp_-hjælpersetup", n)
+        return n
+
+    async def async_import_history(self, until: datetime) -> int:
+        """Første start efter det gamle setup: fortsæt tællerne fra recorderen.
+
+        Sensorerne har samme entity_id som de gamle hjælpere, så historik og langtidsstatistik
+        fortsætter af sig selv. Her overtages tællernes værdier (integraler, dag/måned/år) og
+        de seneste 24 t til de glidende vinduer, så intet starter forfra. Kræver recorder.
+        """
+        if "recorder" not in self.hass.config.components:
+            return 0
+        from homeassistant.components.recorder import get_instance, history
+
+        span = timedelta(hours=max(h for _k, _n, h, *_ in WINDOWS) + 1)
+        eid = {k: f"sensor.{slugify(n)}" for k, n, *_ in INTEGRATORS + PERIODS}   # som entity.py
+        win_src = {k: (eid[s[4:]] if s.startswith("int:") else self.raw_entity(s[4:]))
+                   for k, _n, _h, s, *_ in WINDOWS}
+        ids = sorted(set(eid.values()) | set(win_src.values()))
+
+        def _read() -> dict:
+            return {e: history.state_changes_during_period(
+                self.hass, until - span, until, entity_id=e, no_attributes=True,
+                include_start_time_state=True).get(e, []) for e in ids}
+
+        try:
+            hist = await get_instance(self.hass).async_add_executor_job(_read)
+        except Exception:  # noqa: BLE001 – recorder utilgængelig: start bare fra nul
+            _LOGGER.exception("Kunne ikke læse historik til migrering")
+            return 0
+
+        def series(eid: str) -> list[tuple[datetime, float]]:
+            out = []
+            for st in hist.get(eid, []):
+                try:
+                    out.append((st.last_updated, float(st.state)))
+                except (TypeError, ValueError):
+                    continue
+            return out
+
+        n, now = 0, dt_util.now()
+        for k, *_ in INTEGRATORS:
+            if s := series(eid[k]):
+                self.integrators[k].total = s[-1][1]
+                n += 1
+        for k, _n, cyc, *_ in PERIODS:
+            s = series(eid[k])
+            if s and metrics.period_key(dt_util.as_local(s[-1][0]), cyc) == metrics.period_key(now, cyc):
+                self.periods[k].continue_from(now, s[-1][1])
+                n += 1
+        for k, w in self.windows.items():
+            s = series(win_src[k])
+            if s:
+                w.load([[t.timestamp(), v] for t, v in s])
+                n += 1
+        if n:
+            _LOGGER.warning("Fortsatte %d tællere/vinduer fra det gamle setups historik", n)
         return n
 
     def _seed_basis(self) -> None:

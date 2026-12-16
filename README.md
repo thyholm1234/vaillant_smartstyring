@@ -58,6 +58,7 @@ Ved første start overtager integrationen værdierne fra de gamle hjælpere (`in
 1. Tag en backup. Sluk de gamle `varmepumpe_…`-automationer.
 2. Slet de gamle **sensor-hjælpere** (skabelon, integral, forbrugsmåler, statistik med "VP" i navnet). De har samme entity_id som integrationens sensorer. **Behold `input_…`-hjælperne**, for dem importeres der fra.
 3. Installér integrationen og tilføj den. Loggen skriver "Importerede N værdier fra det gamle vp_-hjælpersetup".
+   Tællerne (målt el/varme/omkostning, dag/måned/år og 24 t-vinduer) fortsætter fra recorderens historik. Sensorerne har samme entity_id og state_class som før, så historik og langtidsstatistik fortsætter uden afbrud.
 4. Når alt kører, sletter du `input_…`-hjælperne, `script.vp_…` og de gamle automationer.
 
 ## Blød start
@@ -84,7 +85,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 92 tests: ren logik + integration i HA-kerne
+pytest            # 94 tests: ren logik + integration i HA-kerne
 ```
 
 ## Licens

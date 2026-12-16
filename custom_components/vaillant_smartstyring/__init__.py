@@ -5,6 +5,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, PLATFORMS
 
@@ -18,8 +19,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coord = VaillantCoordinator(hass, entry)
     await coord.async_setup()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
+    started = dt_util.utcnow()          # før de nye entiteter skriver tilstand
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     coord.import_legacy()
+    if coord.fresh_for_history:         # første start: fortsæt tællere fra det gamle setups historik
+        await coord.async_import_history(started)
     await coord.async_config_entry_first_refresh()
 
     def _all() -> list[VaillantCoordinator]:
