@@ -304,3 +304,17 @@ async def test_imports_old_helper_setup(hass, mqtt_mock):
     assert coord.pump_card == {25: 854.0, 50: 1447.0}
     assert coord.scop_start == {"yh": 100.0, "eh": 40.0, "yw": 20.0, "ew": 10.0}
     await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_buttons(hass, setup, mqtt_mock):
+    coord = hass.data[DOMAIN][setup.entry_id]
+    for e in ("button.vp_varmt_vand_nu", "button.vp_genoptag", "button.vp_stop_saerfunktion", "button.vp_hent_alt"):
+        assert hass.states.get(e) is not None, e
+    called = []
+
+    async def fake():
+        called.append(1)
+    coord.async_hot_water_now = fake
+    await hass.services.async_call("button", "press", {"entity_id": "button.vp_varmt_vand_nu"}, blocking=True)
+    await hass.async_block_till_done()
+    assert called == [1]

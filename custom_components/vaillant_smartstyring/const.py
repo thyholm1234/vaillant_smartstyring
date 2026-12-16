@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "vaillant_smartstyring"
-PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "time", "select", "text"]
+PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "time", "select", "text", "button"]
 
 CONF_MQTT_PREFIX = "mqtt_prefix"
 CONF_CIRCUIT = "circuit"
