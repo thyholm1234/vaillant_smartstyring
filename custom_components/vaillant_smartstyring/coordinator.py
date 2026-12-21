@@ -200,6 +200,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if sv.get(k):
                 setattr(self, k, dt_util.parse_datetime(sv[k]))
         self.lock_target = sv.get("lock_target", self.lock_target)
+        # en opladning/legionella der blev afbrudt af en genstart: slip låsen, og lad en afbrudt
+        # legionella starte forfra i næste vindue (i stedet for at vente 20 t på et nyt forsøg)
+        now = dt_util.now()
+        if self.lock_until and self.lock_until > now:
+            if self.leg_attempt and (self.leg_last is None or self.leg_last < self.leg_attempt) \
+                    and now - self.leg_attempt < timedelta(hours=6):
+                self.leg_attempt = None
+            self.lock_until = now
         for k, v in (sv.get("datetimes") or {}).items():
             if k in self.datetimes and v:
                 self.datetimes[k] = dt_util.parse_datetime(v)

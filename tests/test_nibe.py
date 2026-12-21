@@ -412,3 +412,19 @@ async def test_legionella_runs_in_shadow_mode(hass, nibe_setup):
     assert hass.states.get(f"number.{D}_start_temp_normal").state == "43.0"
     assert hass.states.get(f"select.{D}_hot_water_demand").state == "Economy"
     assert not coord._nibe_active
+
+
+async def test_interrupted_legionella_restarts_after_reboot(hass):
+    """Genstart midt i legionella: låsen slippes, og forsøget nulstilles, så den kører igen."""
+    from custom_components.vaillant_smartstyring.coordinator import VaillantCoordinator
+    _prices(hass)
+    _nibe(hass)
+    now = dt_util.now()
+    store = {"lock_until": (now + timedelta(hours=3)).isoformat(), "lock_target": 60,
+             "leg_attempt": (now - timedelta(minutes=5)).isoformat(),
+             "leg_last": (now - timedelta(days=14)).isoformat(), "seeded": True}
+    with patch("homeassistant.helpers.storage.Store.async_load", return_value=store):
+        entry, coord = await _start(hass)
+    assert coord.leg_attempt is None
+    assert coord.lock_until is not None and coord.lock_until <= dt_util.now()
+    await hass.config_entries.async_unload(entry.entry_id)
