@@ -204,3 +204,42 @@ class AwayTests(unittest.TestCase):
         leg = L.water_plan_until(slots, NOW, 25, home, 60, P)          # legionella over vand_max_temp (55)
         self.assertGreaterEqual(leg[0].target, 60)
         self.assertEqual(L.water_plan_until(slots, NOW, 25, NOW - timedelta(hours=1), 50, P), [])
+
+
+class AwaySavingsTests(unittest.TestCase):
+    def hours(self, n, t_out=2.0, price=1.8, cop=3.2, a=0.316):
+        out = []
+        for i in range(n):
+            hr = (10 + i) % 24
+            base = 18.0 if 6 <= hr < 22 else 16.5
+            out.append(L.SavingHour(base, t_out, a * (base - t_out), cop, price))
+        return out
+
+    KW = dict(away_temp=15.0, a=0.316, cap=8.0, qmax=9.0, tank_temp=55, tank_target=50, tank_loss_kh=0.45, tank_kwh_k=0.65)
+
+    def test_saves_and_grows_with_duration(self):
+        s1, s3, s7 = (L.away_savings(self.hours(h), **self.KW) for h in (24, 72, 168))
+        self.assertGreater(s3["kr"], 0)
+        self.assertLess(s1["kr"], s3["kr"]); self.assertLess(s3["kr"], s7["kr"])
+        self.assertEqual(s3["laveste_temp"], 15.0)
+        self.assertLess(s7["pct"], 60)                           # gulvet er 15 °C, ikke ude
+
+    def test_short_absence_small_or_none(self):
+        s = L.away_savings(self.hours(3), **self.KW)
+        self.assertLess(abs(s["rum_kr"]), 1.0)                  # 3 t: næsten intet at spare (genopvarmning æder det)
+
+    def test_lower_away_temp_saves_more(self):
+        hi = L.away_savings(self.hours(120), **{**self.KW, "away_temp": 16.5})
+        lo = L.away_savings(self.hours(120), **{**self.KW, "away_temp": 12.0})
+        self.assertGreater(lo["varme_kwh"], hi["varme_kwh"])
+        self.assertEqual(hi["vand_kwh_el"], lo["vand_kwh_el"])  # brugsvandet afhænger ikke af rummet
+
+    def test_energy_balance(self):
+        # varme sparet = normal − (hold 15 + genopvarmning); aldrig mere end normal drift
+        s = L.away_savings(self.hours(168), **self.KW)
+        normal = sum(h.need for h in self.hours(168))
+        self.assertLess(s["varme_kwh"], normal)
+        self.assertGreater(s["varme_kwh"], 0)
+
+    def test_empty(self):
+        self.assertIsNone(L.away_savings([], **self.KW))

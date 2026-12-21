@@ -732,6 +732,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "pause_until": self.pause_until,
         }
         data.update(await self._away_outputs(now, state, home_at, away_info, dhw_slots, ebus_ok))
+        data["away"].update(self._away_savings(now, home_at if self.away["active"] else None, raw_slots, outside_now))
 
         x = self._raw()
         self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured(),
@@ -977,6 +978,55 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             out["away_status"] = "holder fraværstemperatur"
         out["reason"] = (f"Fravær til {self._fmt(home_at)} – {out['away_status']}"
                          + ("" if reheating else f" ({p['ude_min_rumtemp']:g} °C, brugsvand slukket)"))
+        return out
+
+    def _away_savings(self, now: datetime, home_at: datetime | None, slots: list[logic.Slot],
+                      outside: float | None) -> dict[str, Any]:
+        """Skønnet besparelse ved fravær: til hjemkomst, eller for 3 døgn som eksempel. Genberegnes pr. kvarter."""
+        p = self.p
+        key = (now.timestamp() // 900, home_at and home_at.timestamp(), p["ude_min_rumtemp"], p["rum_dag_basis"],
+               p["rum_nat_basis"], p["varmt_vand_basis"])
+        if getattr(self, "_sv_key", None) == key:
+            return self._sv_val
+        n = int(min(max((home_at - now).total_seconds() / 3600, 1), 21 * 24)) if home_at else 72
+        by_hour: dict[datetime, list[float]] = {}
+        for sl in slots:
+            by_hour.setdefault(sl.start.astimezone(now.tzinfo).replace(minute=0, second=0, microsecond=0), []).append(sl.price)
+        known = [sum(v) / len(v) for v in by_hour.values()]
+        mean_price = sum(known) / len(known) if known else 2.0
+        temps = self.forecast_temps or ([(now, outside)] if outside is not None else [])
+        wind_now, cloud_now = self._wx_now(now)
+        flow = self._room_flow_fn()
+        start = now.replace(minute=0, second=0, microsecond=0)
+        hours = []
+        for k in range(n):
+            t = start + timedelta(hours=k)
+            mid = t + timedelta(minutes=30)
+            to = logic.temp_at(temps, mid)
+            if to is None:
+                return {}
+            near = min(self.forecast_wx, key=lambda w: abs((w[0] - mid).total_seconds())) if self.forecast_wx else None
+            wind = near[2] if near and near[2] is not None and abs((near[0] - mid).total_seconds()) < 7200 else wind_now
+            cloud = near[3] if near and abs((near[0] - mid).total_seconds()) < 7200 else cloud_now
+            sun = learning.solar_index(learning.solar_elevation(
+                self.hass.config.latitude, self.hass.config.longitude, mid), cloud)
+            base = self._tin_set(mid)
+            pr = by_hour.get(t)
+            hours.append(logic.SavingHour(base, to, self.demand.predict(base, to, wind, sun),
+                                          self.cop_learner.cop(to, flow(to), logic.cop_at),
+                                          sum(pr) / len(pr) if pr else mean_price))
+        pp, tp = self._plan_params(), self._tank_params()
+        res = logic.away_savings(
+            hours, away_temp=p["ude_min_rumtemp"], a=pp["a"], cap=pp["cap"], qmax=pp["qmax"],
+            tank_temp=_num(self.hass, self.e("hwcstoragetemp"), p["varmt_vand_basis"]) or p["varmt_vand_basis"],
+            tank_target=p["varmt_vand_basis"], tank_loss_kh=tp["vand_afkoling"], tank_kwh_k=tp["vand_kwh_pr_k"])
+        out: dict[str, Any] = {}
+        if res:
+            out = {f"besparelse_{k}": v for k, v in res.items()}
+            out["besparelse_periode"] = "til hjemkomst" if home_at else "3 døgns fravær (eksempel)"
+            out["besparelse_kendte_priser_pct"] = round(100 * sum(1 for h in range(n) if (start + timedelta(hours=h)) in by_hour) / n)
+            out["besparelse_tillid"] = round(min(self.demand.confidence(), self.cop_learner.confidence()), 2)
+        self._sv_key, self._sv_val = key, out
         return out
 
     async def _away_water_run(self, target: float, legionella: bool, hts: float) -> None:

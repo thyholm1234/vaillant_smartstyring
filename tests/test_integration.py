@@ -443,3 +443,19 @@ async def test_away_mpc_plans_reheat(hass, setup, mqtt_mock):
     assert dt_util.now() < rs < home
     assert s.attributes["forventet_temp_ankomst"] >= 19.4
     assert 15 <= float(st.get("sensor.vp_mal_rum_dag").state) <= 20
+
+
+async def test_away_savings_shown(hass, setup, mqtt_mock):
+    st = hass.states
+    a = st.get("sensor.vp_fravaer_status").attributes
+    assert a["besparelse_periode"] == "3 døgns fravær (eksempel)"            # vises også før fravær
+    assert a["besparelse_timer"] == 72
+    assert a["besparelse_kr"] > 0 and a["besparelse_kwh_el"] > 0
+    with patch("asyncio.sleep", _fast):
+        await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_mpc_planlaegning"}, blocking=True)
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await _set_home(hass, dt_util.now() + timedelta(days=5))
+    a = st.get("sensor.vp_fravaer_status").attributes
+    assert a["besparelse_periode"] == "til hjemkomst"
+    assert 119 <= a["besparelse_timer"] <= 120
+    assert a["besparelse_kr"] > 0

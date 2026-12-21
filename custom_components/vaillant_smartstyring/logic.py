@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from math import ceil
+from math import ceil, exp
 
 LEVELS = ("billig", "forvarm", "normal", "dyr")
 
@@ -521,3 +521,77 @@ def legionella_due(last: datetime | None, home_at: datetime, p: dict) -> bool:
     if last is None:
         return True
     return (home_at - last) >= timedelta(days=p["legionella_interval"] - p["legionella_vindue"])
+
+
+@dataclass(frozen=True)
+class SavingHour:
+    base: float      # basis-rumtemperatur i timen (dag/nat) ved normal drift
+    t_out: float     # udetemperatur
+    need: float      # kWh varme der holder basis i timen (lært behov inkl. sol og vind)
+    cop: float
+    price: float     # kr/kWh el
+
+
+def away_savings(hours: list[SavingHour], *, away_temp: float, a: float, cap: float, qmax: float,
+                 tank_temp: float, tank_target: float, tank_loss_kh: float, tank_kwh_k: float,
+                 tank_ambient: float = 18.0) -> dict | None:
+    """Skøn over hvad fravær sparer i forhold til normal drift over ``hours`` (inkl. genopvarmning til sidst).
+
+    Rum (1-knude): ved fravær gives der ingen varme, mens huset køler af mod fraværstemperaturen
+    (tab = behov − a·(basis − T)), derefter holdes den; til sidst genopvarmes huset (kapacitet × ΔT
+    plus tabet imens) i de sidste timer. Normal drift holder basis hele vejen.
+    Brugsvand: normal drift dækker beholderens stilstandstab (afkøling × kWh el pr. K); ved fravær
+    køler den eksponentielt mod rummet og opvarmes én gang til målet før hjemkomst.
+    COP ved fraværstemperatur sættes som ved basis (lavere fremløb ville give lidt mere), så skønnet er forsigtigt.
+    """
+    if not hours or cap <= 0 or a <= 0:
+        return None
+    base_el = base_kr = away_el = away_kr = 0.0
+    heat_base = heat_away = 0.0
+    T = hours[0].base
+    for h in hours:
+        base_el += h.need / max(h.cop, 1.0)
+        base_kr += h.need / max(h.cop, 1.0) * h.price
+        heat_base += h.need
+        floor = min(away_temp, h.base)
+        need_T = max(h.need - a * (h.base - T), 0.0)        # varme der ville holde den aktuelle temperatur
+        if T > floor + 1e-6:
+            raw = T - need_T / cap                           # ingen varme: køler af
+            q = cap * (floor - raw) if raw < floor else 0.0  # den del af timen der skal holde bunden
+            T = max(raw, floor)
+        else:
+            q = max(h.need - a * (h.base - floor), 0.0)      # holder fraværstemperaturen
+        heat_away += q
+        away_el += q / max(h.cop, 1.0)
+        away_kr += q / max(h.cop, 1.0) * h.price
+    # genopvarmning til basis: kapacitet × ΔT, fordelt over de sidste timer (højst qmax ud over behovet)
+    last = hours[-1]
+    dT = max(last.base - T, 0.0)
+    reheat = cap * dT
+    n = max(1, min(len(hours), int(-(-reheat // max(qmax - last.need, 0.5)))))
+    tail = hours[-n:]
+    p_tail = sum(h.price for h in tail) / len(tail)
+    cop_tail = sum(h.cop for h in tail) / len(tail)
+    reheat += sum(a * dT / 2 for _ in tail)                  # ekstra tab mens den stiger (gns. halv ΔT)
+    heat_away += reheat
+    away_el += reheat / max(cop_tail, 1.0)
+    away_kr += reheat / max(cop_tail, 1.0) * p_tail
+    # brugsvand
+    hrs = len(hours)
+    p_all = sum(h.price for h in hours) / hrs
+    span = max(tank_target - tank_ambient, 1.0)
+    k = tank_loss_kh / span                                   # 1/h
+    standby = tank_loss_kh * hrs * tank_kwh_k
+    t_end = tank_ambient + (max(tank_temp, tank_ambient) - tank_ambient) * exp(-k * hrs)
+    recharge = max(tank_target - t_end, 0.0) * tank_kwh_k
+    dhw_el = standby - recharge
+    room_el = base_el - away_el
+    return {
+        "timer": hrs,
+        "rum_kwh_el": round(room_el, 1), "rum_kr": round(base_kr - away_kr, 2),
+        "vand_kwh_el": round(dhw_el, 1), "vand_kr": round(dhw_el * p_all, 2),
+        "kwh_el": round(room_el + dhw_el, 1), "kr": round(base_kr - away_kr + dhw_el * p_all, 2),
+        "varme_kwh": round(heat_base - heat_away, 1),
+        "laveste_temp": round(T, 1), "beholder_slut": round(t_end, 1),
+        "pct": round(100 * (room_el + dhw_el) / (base_el + standby), 0) if base_el + standby > 0 else None,
+    }
