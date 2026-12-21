@@ -1,6 +1,6 @@
 """Lav NIBE-udgaven af dashboardet ud fra dashboard/varmepumpe.json.
 
-    python3 tools/nibe_dashboard.py dashboard/varmepumpe.json <entiteter.txt> <hydraulik.json> <ud.json> [--bubble]
+    python3 tools/nibe_dashboard.py dashboard/varmepumpe.json <entiteter.txt> <hydraulik.json> <ud.json> [--bubble] [--mushroom]
 
 * ebusd-entiteter oversættes til NIBE (myUplink) hvor der findes et modstykke.
 * Kort der stadig peger på noget, anlægget ikke har, fjernes (i entities-kort kun den enkelte række).
@@ -152,12 +152,13 @@ def nibe_views() -> list[dict]:
 
 
 BUBBLE = "--bubble" in sys.argv       # Bubble Card installeret på målet: behold fravær-popuppen
+MUSHROOM = "--mushroom" in sys.argv   # Mushroom installeret på målet: behold chips
 
 
 def native(card: dict) -> list[dict]:
     """Ingen HACS-kort på målet: mushroom-chips → markdown-linje, bubble-card pop-up → almindelige kort."""
     t = card.get("type")
-    if t == "custom:mushroom-chips-card":
+    if t == "custom:mushroom-chips-card" and not MUSHROOM:
         parts = []
         for ch in card.get("chips", []):
             icon = ch.get("icon", "")
@@ -181,7 +182,7 @@ def build(src: dict, have: set[str], hydraulic: dict) -> dict:
             sec["cards"] = [n for c in sec["cards"] for n in native(c)]
         if v.get("path") == "oversigt" and BUBBLE:     # popuppen åbnes fra en flise (kortet røres ikke)
             for sec in secs:
-                if sec["cards"] and sec["cards"][0].get("type") == "markdown":
+                if sec["cards"] and sec["cards"][0].get("type") in ("markdown", "custom:mushroom-chips-card"):
                     sec["cards"].append({"type": "tile", "entity": "sensor.vp_fravaer_status", "name": "Fravær",
                                          "icon": "mdi:bag-suitcase", "vertical": False,
                                          "tap_action": {"action": "navigate", "navigation_path": "#fravaer"},
@@ -203,7 +204,7 @@ def build(src: dict, have: set[str], hydraulic: dict) -> dict:
 
 
 if __name__ == "__main__":
-    sys.argv = [a for a in sys.argv if a != "--bubble"]
+    sys.argv = [a for a in sys.argv if a not in ("--bubble", "--mushroom")]
     src = json.load(open(sys.argv[1]))
     have = {ln.strip() for ln in open(sys.argv[2]) if ln.strip()}
     hyd = json.load(open(sys.argv[3]))

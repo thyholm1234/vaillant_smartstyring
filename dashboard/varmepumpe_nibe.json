@@ -13,9 +13,34 @@
      "column_span": 2,
      "cards": [
       {
-       "type": "markdown",
-       "text_only": true,
-       "content": "<center><ha-icon icon=\"mdi:chart-timeline-variant\"></ha-icon> {{ 'Plan aktiv' if state_attr('sensor.vp_plan','aktiv') else 'Plan ikke aktiv' }} · {{ states('sensor.vp_plan') }} K &nbsp;·&nbsp; <ha-icon icon=\"mdi:cash-fast\"></ha-icon> Plan sparer {{ states('sensor.vp_plan_forventet_besparelse_24_t') }} kr (24 t) &nbsp;·&nbsp; <ha-icon icon=\"mdi:history\"></ha-icon> Backtest 7 d: {{ states('sensor.vp_backtest') }} kr opnået · {{ states('sensor.vp_backtest_effektivitet') }} % af mulig &nbsp;·&nbsp; <ha-icon icon=\"mdi:brain\"></ha-icon> Lært: COP×{{ states('sensor.vp_laering_cop_faktor') }} · {{ states('sensor.vp_laering_varmetab') }} W/K</center>"
+       "type": "custom:mushroom-chips-card",
+       "alignment": "center",
+       "chips": [
+        {
+         "type": "template",
+         "icon": "mdi:chart-timeline-variant",
+         "icon_color": "{{ 'green' if state_attr('sensor.vp_plan','aktiv') else 'grey' }}",
+         "content": "{{ 'Plan aktiv' if state_attr('sensor.vp_plan','aktiv') else 'Plan ikke aktiv' }} · {{ states('sensor.vp_plan') }} K"
+        },
+        {
+         "type": "template",
+         "icon": "mdi:cash-fast",
+         "icon_color": "green",
+         "content": "Plan sparer {{ states('sensor.vp_plan_forventet_besparelse_24_t') }} kr (24 t)"
+        },
+        {
+         "type": "template",
+         "icon": "mdi:history",
+         "icon_color": "teal",
+         "content": "Backtest 7 d: {{ states('sensor.vp_backtest') }} kr opnået · {{ states('sensor.vp_backtest_effektivitet') }} % af mulig"
+        },
+        {
+         "type": "template",
+         "icon": "mdi:brain",
+         "icon_color": "purple",
+         "content": "Lært: COP×{{ states('sensor.vp_laering_cop_faktor') }} · {{ states('sensor.vp_laering_varmetab') }} W/K"
+        }
+       ]
       }
      ]
     },
@@ -647,9 +672,93 @@
      "type": "grid",
      "cards": [
       {
-       "type": "markdown",
-       "text_only": true,
-       "content": "<center><ha-icon icon=\"{{ 'mdi:water-boiler' if 'hwc' in states('sensor.vp_driftsstatus') else 'mdi:heat-pump' }}\"></ha-icon> {% set s=states('sensor.vp_driftsstatus') %}{% set m={'standby':'Standby','frost_protect':'Frostsikring','heat_prerun':'Starter','heat_overrun':'Efterløb','heat_compressor_active':'Varmer','heat_compressor_shutdown':'Stopper','heat_compressor_blocked':'Blokeret','hwc_prerun':'Starter (vand)','hwc_compressor_active':'Varmt vand','hwc_overrun':'Efterløb (vand)','hwc_compressor_blocked':'Blokeret (vand)','heat_immersion_heater_active':'Elpatron','hwc_immersion_heater_active':'Elpatron (vand)'} %}{{ m.get(s, 'Afrimning' if 'defrost' in s else s|replace('_',' ')|capitalize) }} &nbsp;·&nbsp; <ha-icon icon=\"mdi:gauge\"></ha-icon> COP {{ (states('sensor.vp_cop')|float(0))|round(1)|string|replace('.',',') }} &nbsp;·&nbsp; <ha-icon icon=\"mdi:cash\"></ha-icon> {{ (states('sensor.stromligning_current_price_vat')|float(0))|round(2)|string|replace('.',',') }} kr &nbsp;·&nbsp; <ha-icon icon=\"mdi:thermometer\"></ha-icon> {{ (states('sensor.udenfor_vvm_310_3x400v_outdoor_temperature')|float(0))|round(1)|string|replace('.',',') }} °C &nbsp;·&nbsp; <ha-icon icon=\"mdi:water-thermometer\"></ha-icon> {{ (states('sensor.udenfor_vvm_310_3x400v_hot_water_top_bt7')|float(0))|round(0)|string|replace('.',',') }} °C &nbsp;·&nbsp; <ha-icon icon=\"mdi:robot\"></ha-icon> {{ 'Prisstyring' if is_state('switch.vp_smart_prisstyring','on') else 'Basis' }} &nbsp;·&nbsp; </center>"
+       "type": "custom:mushroom-chips-card",
+       "alignment": "center",
+       "chips": [
+        {
+         "type": "template",
+         "content": "{% set s=states('sensor.vp_driftsstatus') %}{% set m={'standby':'Standby','frost_protect':'Frostsikring','heat_prerun':'Starter','heat_overrun':'Efterløb','heat_compressor_active':'Varmer','heat_compressor_shutdown':'Stopper','heat_compressor_blocked':'Blokeret','hwc_prerun':'Starter (vand)','hwc_compressor_active':'Varmt vand','hwc_overrun':'Efterløb (vand)','hwc_compressor_blocked':'Blokeret (vand)','heat_immersion_heater_active':'Elpatron','hwc_immersion_heater_active':'Elpatron (vand)'} %}{{ m.get(s, 'Afrimning' if 'defrost' in s else s|replace('_',' ')|capitalize) }}",
+         "icon": "{{ 'mdi:water-boiler' if 'hwc' in states('sensor.vp_driftsstatus') else 'mdi:heat-pump' }}",
+         "icon_color": "{{ 'orange' if is_state('binary_sensor.vp_kompressor_korer','on') else 'grey' }}",
+         "tap_action": {
+          "action": "more-info",
+          "entity": "sensor.vp_driftsstatus"
+         }
+        },
+        {
+         "type": "template",
+         "content": "COP {{ (states('sensor.vp_cop')|float(0))|round(1)|string|replace('.',',') }}",
+         "icon": "mdi:gauge",
+         "icon_color": "teal",
+         "tap_action": {
+          "action": "more-info",
+          "entity": "sensor.vp_cop"
+         }
+        },
+        {
+         "type": "template",
+         "content": "{{ (states('sensor.stromligning_current_price_vat')|float(0))|round(2)|string|replace('.',',') }} kr",
+         "icon": "mdi:cash",
+         "icon_color": "{% set l=states('sensor.vp_prisniveau') %}{{ 'green' if 'billig' in l else ('red' if 'dyr' in l else 'amber') }}",
+         "tap_action": {
+          "action": "more-info",
+          "entity": "sensor.stromligning_current_price_vat"
+         }
+        },
+        {
+         "type": "template",
+         "content": "{{ (states('sensor.udenfor_vvm_310_3x400v_outdoor_temperature')|float(0))|round(1)|string|replace('.',',') }} °C",
+         "icon": "mdi:thermometer",
+         "icon_color": "blue",
+         "tap_action": {
+          "action": "more-info",
+          "entity": "sensor.udenfor_vvm_310_3x400v_outdoor_temperature"
+         }
+        },
+        {
+         "type": "template",
+         "content": "{{ (states('sensor.udenfor_vvm_310_3x400v_hot_water_top_bt7')|float(0))|round(0)|string|replace('.',',') }} °C",
+         "icon": "mdi:water-thermometer",
+         "icon_color": "red",
+         "tap_action": {
+          "action": "more-info",
+          "entity": "sensor.udenfor_vvm_310_3x400v_hot_water_top_bt7"
+         }
+        },
+        {
+         "type": "template",
+         "content": "{{ 'Prisstyring' if is_state('switch.vp_smart_prisstyring','on') else 'Basis' }}",
+         "icon": "mdi:robot",
+         "icon_color": "{{ 'green' if is_state('switch.vp_smart_prisstyring','on') else 'grey' }}",
+         "tap_action": {
+          "action": "more-info",
+          "entity": "switch.vp_smart_prisstyring"
+         }
+        },
+        {
+         "type": "conditional",
+         "conditions": [
+          {
+           "condition": "state",
+           "entity": "switch.vp_ude",
+           "state": "on"
+          }
+         ],
+         "chip": {
+          "type": "template",
+          "content": "{{ 'Fravær · ' ~ states('sensor.vp_fravaer_status') ~ ((' · hjem ' ~ (states('datetime.vp_hjemkomst')|as_datetime|as_local).strftime('%d/%m %H:%M')) if states('datetime.vp_hjemkomst') not in ['unknown','unavailable'] else '') }}",
+          "icon": "mdi:bag-suitcase",
+          "icon_color": "purple",
+          "tap_action": {
+           "action": "navigate",
+           "navigation_path": "#fravaer"
+          }
+         }
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
       },
       {
        "type": "tile",
