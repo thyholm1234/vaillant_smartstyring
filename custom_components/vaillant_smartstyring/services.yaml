@@ -47,3 +47,12 @@ learning_reset:
 home_now:
   name: Jeg er hjemme
   description: Afslutter fravær med det samme, genoptager normal drift og varmer brugsvand nu, hvis beholderen er under basis.
+set_legionella_done:
+  name: Registrér legionella som gennemført
+  description: Sætter tidspunktet for sidste gennemførte legionella (standard nu), fx efter en kørsel der blev afbrudt.
+  fields:
+    when:
+      name: Tidspunkt
+      example: "2026-12-21 03:19:00"
+      selector:
+        datetime:

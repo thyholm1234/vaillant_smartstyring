@@ -85,7 +85,7 @@ Entiteterne hedder `sensor.vp_…`, `number.vp_…`, `switch.vp_…`, `select.vp
 
 ## Tjenester
 `vaillant_smartstyring.` `pause` · `resume` · `quick_veto` · `stop_special_modes` · `hot_water_now` · `poll_all` ·
-`parameter_load` · `parameter_write` · `schedule_load` · `schedule_save` · `week_load` · `week_save` · `week_copy` · `reload_schedules` · `scop_reset` · `learning_reset` · `home_now`
+`parameter_load` · `parameter_write` · `schedule_load` · `schedule_save` · `week_load` · `week_save` · `week_copy` · `reload_schedules` · `scop_reset` · `learning_reset` · `home_now` · `set_legionella_done`
 
 ## Dashboard
 `dashboard/varmepumpe.json` er et komplet dashboard (8 faner) til integrationens entiteter. Opret et tomt dashboard, åbn *Rediger → Rå konfigurationseditor* og indsæt filen.

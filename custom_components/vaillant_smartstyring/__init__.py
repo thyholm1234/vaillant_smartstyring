@@ -11,7 +11,7 @@ from .const import DOMAIN, PLATFORMS
 
 SERVICES = ("pause", "resume", "quick_veto", "stop_special_modes", "hot_water_now", "week_copy", "poll_all",
             "parameter_load", "parameter_write", "schedule_load", "schedule_save", "week_load", "week_save",
-            "reload_schedules", "scop_reset", "learning_reset", "home_now")
+            "reload_schedules", "scop_reset", "learning_reset", "home_now", "set_legionella_done")
 from .coordinator import VaillantCoordinator
 
 
@@ -43,6 +43,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         for c in _all():
             await c.async_quick_veto(call.data.get("temperature"))
 
+    async def legionella_done(call: ServiceCall) -> None:
+        for c in _all():
+            await c.async_set_legionella_done(call.data.get("when"))
+
     async def week_copy(call: ServiceCall) -> None:
         for c in _all():
             await c.async_week_copy(call.data["to"])
@@ -68,6 +72,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         reg(DOMAIN, "stop_special_modes", simple("async_stop_special"))
         reg(DOMAIN, "hot_water_now", background("async_hot_water_now"))
         reg(DOMAIN, "home_now", background("async_home_now"))
+        reg(DOMAIN, "set_legionella_done", legionella_done, vol.Schema({vol.Optional("when"): cv.datetime}))
         for name, m in (("parameter_load", "async_parameter_load"), ("parameter_write", "async_parameter_write"),
                         ("schedule_load", "async_tp_load"), ("schedule_save", "async_tp_save"),
                         ("week_load", "async_week_load"), ("week_save", "async_week_save"),

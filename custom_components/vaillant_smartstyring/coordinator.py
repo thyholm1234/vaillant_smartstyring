@@ -1110,6 +1110,17 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._charging = False
             await self._save()
 
+    async def async_set_legionella_done(self, when: datetime | None = None) -> None:
+        """Registrér en legionella som gennemført (fx en kørsel der blev afbrudt, men nåede tæt på målet)."""
+        when = when or dt_util.now()
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=dt_util.get_default_time_zone())
+        self.leg_last = when
+        self.leg_attempt = when
+        await self._save()
+        await self._logbook("Varmepumpe", f"Legionella registreret som gennemført {dt_util.as_local(when):%d/%m %H:%M}")
+        await self.async_refresh()
+
     async def async_set_datetime(self, key: str, value: datetime | None) -> None:
         self.datetimes[key] = value
         await self._save()

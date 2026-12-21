@@ -488,3 +488,11 @@ async def test_away_legionella_only_after_long_absence(hass, setup, mqtt_mock):
         a = st.get("sensor.vp_fravaer_status").attributes
         assert a["legionella"] is True and a["vand_maal"] == 60 and a["fravaer_dage"] >= 7
     assert st.get("number.vp_fravaer_ankomst_under").attributes["friendly_name"].endswith("VP hjemkomst temp. offset")
+
+
+async def test_set_legionella_done(hass, setup, mqtt_mock):
+    await hass.services.async_call(DOMAIN, "set_legionella_done", {"when": "2026-12-21 03:19:00"}, blocking=True)
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][setup.entry_id]
+    assert dt_util.as_local(coord.leg_last).strftime("%Y-%m-%d %H:%M") == "2026-12-21 03:19"
+    assert hass.states.get("sensor.vp_legionella_sidst").state.startswith("2026-12-21")
