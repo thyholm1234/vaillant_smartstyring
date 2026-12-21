@@ -318,3 +318,128 @@ async def test_buttons(hass, setup, mqtt_mock):
     await hass.services.async_call("button", "press", {"entity_id": "button.vp_varmt_vand_nu"}, blocking=True)
     await hass.async_block_till_done()
     assert called == [1]
+
+
+async def _set_home(hass, when):
+    await hass.services.async_call("datetime", "set_value", {"entity_id": "datetime.vp_hjemkomst",
+                                                             "datetime": when}, blocking=True)
+    await hass.async_block_till_done()
+
+
+async def test_away_with_arrival(hass, setup, mqtt_mock, freezer):
+    """Fravær: fast temperatur og brugsvand slukket; genopvarmning og varmt vand før hjemkomst; 'jeg er hjemme'."""
+    st = hass.states
+    with patch("asyncio.sleep", _fast):
+        await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_mpc_planlaegning"}, blocking=True)
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await hass.async_block_till_done()
+        assert st.get("switch.vp_ude").attributes["friendly_name"] == "VP fravær"
+        assert st.get("sensor.vp_styringstilstand").state == "ude"
+        assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["off"]           # brugsvand slukket
+        assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] == "15"          # fraværstemperatur
+        assert published(mqtt_mock, "ebusd/700/Z1NightTemp/set")[-1] == "15"
+        assert st.get("sensor.vp_fravaer_status").state == "ude"                    # ingen hjemkomst sat
+
+        # hjemkomst langt ude: holder fraværstemperaturen
+        await _set_home(hass, dt_util.now() + timedelta(days=3))
+        assert st.get("sensor.vp_fravaer_status").state == "holder fraværstemperatur"
+        assert "Fravær til" in st.get("sensor.vp_styring_arsag").state
+        assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] == "15"
+
+        # hjemkomst om 3 t: genopvarmning (skøn uden plan) og varmt vand inden ankomst
+        await _set_home(hass, dt_util.now() + timedelta(hours=3))
+        for _ in range(3):
+            await hass.async_block_till_done()
+        s = st.get("sensor.vp_fravaer_status")
+        assert s.state.startswith(("genopvarmer", "varmer brugsvand")), s.state
+        assert s.attributes["genopvarmning_start"] is not None
+        assert s.attributes["vand_maal"] in (50, 60)
+        assert st.get("sensor.vp_mal_rum_dag").state == "20.0"                       # tilbage på basis
+        assert st.get("sensor.vp_mal_rum_nat").state == "20.0"                       # også om natten
+        vs = dt_util.parse_datetime(s.attributes["vand_start"])                       # planlagt opladning før ankomst
+        assert dt_util.now() - timedelta(minutes=15) <= vs < dt_util.now() + timedelta(hours=3)
+        coord = hass.data[DOMAIN][setup.entry_id]
+        for _ in range(16):                       # følg den planlagte start (den kan rykke senere)
+            if "load" in published(mqtt_mock, "ebusd/700/HwcSFMode/set"):
+                break
+            vs = dt_util.parse_datetime(st.get("sensor.vp_fravaer_status").attributes["vand_start"])
+            freezer.move_to(max(vs, dt_util.now()) + timedelta(minutes=1))
+            await coord.async_refresh()
+            for _ in range(3):
+                await hass.async_block_till_done()
+        assert dt_util.now() < dt_util.parse_datetime(s.attributes["hjemkomst"])     # før ankomst
+        assert "auto" in published(mqtt_mock, "ebusd/700/HwcOpMode/set")            # brugsvand tændt til opladning
+        assert "load" in published(mqtt_mock, "ebusd/700/HwcSFMode/set")
+
+        # hjemkomst udsat til om 3 dage: brugsvandet slukkes igen
+        mqtt_mock.async_publish.reset_mock()
+        await _set_home(hass, dt_util.now() + timedelta(days=3))
+        await hass.async_block_till_done()
+        assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["off"]
+        assert st.get("sensor.vp_fravaer_status").state == "holder fraværstemperatur"
+
+        # jeg er hjemme: slut nu, brugsvand tilbage, hjemkomst ryddet, opladning (beholder 45 < 50 − 2)
+        mqtt_mock.async_publish.reset_mock()
+        await hass.services.async_call("button", "press", {"entity_id": "button.vp_jeg_er_hjemme"}, blocking=True)
+        for _ in range(3):
+            await hass.async_block_till_done()
+        assert st.get("switch.vp_ude").state == "off"
+        assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["auto"]
+        assert st.get("datetime.vp_hjemkomst").state == "unknown"
+        assert "load" in published(mqtt_mock, "ebusd/700/HwcSFMode/set")
+        assert st.get("sensor.vp_fravaer_status").state == "fra"
+
+
+async def test_away_ends_at_arrival(hass, setup, mqtt_mock, freezer):
+    with patch("asyncio.sleep", _fast):
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await _set_home(hass, dt_util.now() + timedelta(minutes=2))
+        assert hass.states.get("switch.vp_ude").state == "on"
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        for _ in range(3):
+            await hass.async_block_till_done()
+        assert hass.states.get("switch.vp_ude").state == "off"
+        assert hass.states.get("datetime.vp_hjemkomst").state == "unknown"
+        assert published(mqtt_mock, "ebusd/700/HwcOpMode/set")[-1] == "auto"     # brugsvand tændt igen
+        assert hass.states.get("sensor.vp_styringstilstand").state != "ude"
+
+
+async def test_away_push_to_phone(hass, setup, mqtt_mock):
+    calls = []
+
+    async def _rec(call):
+        calls.append(call.data)
+    hass.services.async_register("notify", "mobile_app_test", _rec)
+    with patch("asyncio.sleep", _fast):
+        await hass.services.async_call("text", "set_value", {"entity_id": "text.vp_besked_tjeneste",
+                                                             "value": "notify.mobile_app_test"}, blocking=True)
+        await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_mpc_planlaegning"}, blocking=True)
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await _set_home(hass, dt_util.now() + timedelta(hours=3))
+        for _ in range(3):
+            await hass.async_block_till_done()
+    titles = [c["title"] for c in calls]
+    assert "Varmepumpe: genopvarmning startet" in titles
+    assert titles.count("Varmepumpe: genopvarmning startet") == 1
+
+
+async def test_away_mpc_plans_reheat(hass, setup, mqtt_mock):
+    """Med MPC: planen lader huset falde til 15 °C og løfter det igen inden hjemkomst."""
+    st = hass.states
+    home = dt_util.now() + timedelta(hours=20)
+    with patch("asyncio.sleep", _fast):
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await _set_home(hass, home)
+    s = st.get("sensor.vp_fravaer_status")
+    assert s.attributes["planlagt_af"] == "MPC-plan"
+    tl = st.get("sensor.vp_plan").attributes["timeline"]
+    temps = [t["temp"] for t in tl]
+    assert min(temps) < 18.0                                       # falder mod fraværstemperaturen (tidskonstant ~27 t)
+    assert min(temps) >= 15.0 - 0.05                               # men aldrig under
+    arr = [t for t in tl if dt_util.parse_datetime(t["t"]) + timedelta(hours=1) > home - timedelta(hours=1)][0]
+    assert arr["temp"] >= 20 - 0.55                                # varm ved ankomst (dagbasis 20)
+    rs = dt_util.parse_datetime(s.attributes["genopvarmning_start"])
+    assert dt_util.now() < rs < home
+    assert s.attributes["forventet_temp_ankomst"] >= 19.4
+    assert 15 <= float(st.get("sensor.vp_mal_rum_dag").state) <= 20

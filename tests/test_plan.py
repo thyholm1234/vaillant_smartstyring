@@ -55,6 +55,52 @@ class PlanTests(unittest.TestCase):
         self.assertLessEqual(s[0].x_start, KW["hi"])
 
 
+class AwayPlanTests(unittest.TestCase):
+    """Fravær: rummet må falde til fraværstemperaturen og skal være oppe igen ved hjemkomst."""
+    L = None
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("logic_away", f"{PKG}/logic.py")
+        cls.L = importlib.util.module_from_spec(spec); sys.modules["logic_away"] = cls.L; spec.loader.exec_module(cls.L)
+
+    def _plan(self, prices, home_h, away_temp=15.0, base=18.0):
+        hs = hours(prices)
+        home = NOW + timedelta(hours=home_h)
+        b = self.L.away_bounds([h.start for h in hs], [base] * len(hs), home, away_temp, -1.5, 3.0, 0.4)
+        return P.plan(hs, 0.0, bounds=b, **{**KW, "lo": -1.5}), home
+
+    def test_cools_then_warm_at_arrival(self):
+        s, home = self._plan([1.0] * 36, 30)
+        self.assertLess(min(x.x_end for x in s[:24]), -2.0)          # falder mod 15 °C (−3 K)
+        arr = [x for x in s if x.start + timedelta(hours=1) > home - timedelta(hours=1)][0]
+        self.assertGreaterEqual(arr.x_end, -0.5 - 0.05)               # varm ved ankomst
+        self.assertGreaterEqual(min(x.x_end for x in s), -3.0 - 0.05)  # aldrig under fraværstemperaturen
+
+    def test_reheat_uses_cheap_hours_before_arrival(self):
+        pr = [2.0] * 18 + [0.2] * 4 + [3.0] * 8 + [2.0] * 6           # billigt 18–22, dyrt 22–30, hjem kl. 30
+        s, home = self._plan(pr, 30)
+        q_cheap, q_dear = sum(x.q for x in s[18:22]), sum(x.q for x in s[22:28])
+        self.assertGreater(q_cheap, q_dear)
+        arr = [x for x in s if x.start + timedelta(hours=1) > home - timedelta(hours=1)][0]
+        self.assertGreaterEqual(arr.x_end, -0.55)
+
+    def test_cheaper_than_holding_base(self):
+        s, _ = self._plan([1.0] * 36, 30)
+        hold = P.plan(hours([1.0] * 36), 0.0, **KW)
+        self.assertLess(cost(s), cost(hold) * 0.9)
+
+    def test_arrival_beyond_horizon_holds_away_temp(self):
+        s, _ = self._plan([1.0] * 24, 60)
+        self.assertLess(s[-1].x_end, -2.5)
+        self.assertLess(max(x.q for x in s[12:]), 3.0)                # kun det der holder 15 °C
+
+    def test_no_bounds_unchanged(self):
+        a = P.plan(hours([1.0, 2.0, 0.5] * 8), 0.0, **KW)
+        b = P.plan(hours([1.0, 2.0, 0.5] * 8), 0.0, bounds=None, **KW)
+        self.assertEqual(a, b)
+
+
 class BacktestTests(unittest.TestCase):
     def rows(self, actual_shift=True):
         pr = [1.0] * 6 + [4.0] * 4 + [1.0] * 14

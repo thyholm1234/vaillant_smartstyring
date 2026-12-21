@@ -5,9 +5,9 @@ L = importlib.util.module_from_spec(spec); sys.modules["logic"] = L; spec.loader
 
 P = dict(pris_altid_billig=-1, pris_altid_dyr=10, billigste_andel=25, dyreste_andel=25, min_varighed=30,
          bagud_graense=-300, boost_min_udetemp=-3, boost_max_el=3.5, forvarm_timer_for_dyr_periode=2,
-         forvarm_min_prisforhold=1.25, vejr_fald=5, ude_saenkning=3, ude_min_rumtemp=15, max_rumtemp=24,
+         forvarm_min_prisforhold=1.25, vejr_fald=5, ude_min_rumtemp=15, max_rumtemp=24,
          min_rumtemp=19, rum_billig_tillaeg=1, rum_dyr_fradrag=1, forvarm_rumtillaeg=1, varmt_vand_basis=50,
-         ude_vand_saenkning=10, vand_hold_temp=38, vand_billig_tillaeg=5, vand_dyr_fradrag=5,
+         vand_hold_temp=38, vand_billig_tillaeg=5, vand_dyr_fradrag=5,
          vand_afkoling=0.4, vand_opvarmning=8.5, vand_kwh_pr_k=0.65, vand_soegevindue=10, vand_max_temp=55)
 NOW = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
 
@@ -106,12 +106,14 @@ class T(unittest.TestCase):
         self.assertEqual(L.room_target("billig", 21, 24.5, P), 21)       # rum over max
         self.assertEqual(L.room_target("dyr", 21, 18, P), 21)           # rum under min
         self.assertEqual(L.room_target("dyr", 21, 21, P), 20)
-        self.assertEqual(L.room_target("ude", 21, None, P), 18)
+        self.assertEqual(L.room_target("ude", 21, None, P), 15)
+        self.assertEqual(L.room_target("ude", 14, None, P), 14)   # aldrig over basis
         self.assertEqual(L.water_target("billig", False, None, 0, NOW, P), 55)
         self.assertEqual(L.water_target("dyr", False, None, 0, NOW, P), 45)
         self.assertEqual(L.water_target("normal", True, None, 0, NOW, P), 38)
         self.assertEqual(L.water_target("normal", True, NOW + timedelta(hours=1), 52, NOW, P), 52)
-        self.assertEqual(L.water_target("ude", False, None, 0, NOW, P), 40)
+        self.assertEqual(L.water_target("ude", False, None, 0, NOW, P), 50)   # basis; brugsvandet er slukket
+        self.assertEqual(L.water_target("ude", False, NOW + timedelta(hours=1), 60, NOW, P), 60)   # opladning før hjemkomst
 
     def test_water_plan(self):
         s = day([2.0] * 14 + [0.5] * 4 + [2.0] * 6)   # billigt kl. 02-06 lokal-ish (t 14..18 fra start)
@@ -159,3 +161,46 @@ class TestGentle(unittest.TestCase):
         self.assertEqual(L.limit_step(22, 20.5, now - timedelta(minutes=30), now, 0.5, timedelta(minutes=30)), 21)
         self.assertEqual(L.limit_step(19, 20, None, now, 0.5, timedelta(minutes=30)), 19.5)
         self.assertEqual(L.limit_step(21, None, None, now, 0.5, timedelta(minutes=30)), 21)
+
+
+class AwayTests(unittest.TestCase):
+    def test_bounds(self):
+        home = NOW + timedelta(hours=10)
+        starts = [NOW + timedelta(hours=i) for i in range(14)]
+        b = L.away_bounds(starts, [18.0] * 14, home, 15.0, -1.5, 3.0, 0.4)
+        self.assertEqual(b[0], (-3.0, 0.0, 0.0))            # fravær: 15 °C–basis, ingen komfortstraf
+        self.assertEqual(b[8], (-3.0, 0.0, 0.0))            # 08–09 slutter senest 1 t før ankomst kl. 10
+        self.assertEqual(b[9], (-0.5, 3.0, 0.4))            # 09–10: varm fra kl. 10 − 1 t
+        self.assertEqual(b[11], (-0.5, 3.0, 0.4))           # første 2 t efter hjemkomst
+        self.assertEqual(b[12], (-1.5, 3.0, 0.4))           # derefter normalt bånd
+        b2 = L.away_bounds(starts[:1], [16.5], home, 17.0, -1.5, 3.0, 0.4)
+        self.assertEqual(b2[0][0], 0.0)                     # fraværstemp over basis: ingen sænkning
+
+    def test_reheat_hours(self):
+        self.assertEqual(L.reheat_hours(0, 8, 0.3, 9, 18, 0), 0.0)
+        h = L.reheat_hours(3, 8, 0.3, 9, 18, 0)             # 24 kWh ekstra, 9−5,4 = 3,6 kW til overs
+        self.assertAlmostEqual(h, 24 / 3.6 * 1.25 + 0.5, delta=0.1)
+        self.assertGreater(L.reheat_hours(3, 8, 0.3, 9, 18, -10), h)
+
+    def test_legionella_due(self):
+        P2 = {**P, "legionella_interval": 7, "legionella_vindue": 1}
+        home = NOW + timedelta(days=5)
+        self.assertTrue(L.legionella_due(None, home, P2))
+        self.assertFalse(L.legionella_due(NOW, home, P2))
+        self.assertTrue(L.legionella_due(NOW - timedelta(days=2), home, P2))
+
+    def test_water_until_arrival(self):
+        slots = [L.Slot(NOW + timedelta(minutes=15 * i), NOW + timedelta(minutes=15 * (i + 1)),
+                        0.2 if 16 <= i < 32 else 2.0) for i in range(96)]   # billigt 04–08
+        home = NOW + timedelta(hours=9)
+        self.assertEqual(L.water_plan_until(slots, NOW - timedelta(hours=10), 25, home, 50, P), [])  # for tidligt
+        b = L.water_plan_until(slots, NOW, 25, home, 50, P)
+        self.assertEqual(len(b), 1)
+        self.assertEqual(b[0].status, "plan")
+        st = datetime.fromtimestamp(b[0].start, timezone.utc)
+        self.assertTrue(NOW + timedelta(hours=4) <= st < NOW + timedelta(hours=8))   # i de billige timer
+        self.assertLessEqual(b[0].end, home.timestamp())
+        self.assertGreaterEqual(b[0].target, 50)
+        leg = L.water_plan_until(slots, NOW, 25, home, 60, P)          # legionella over vand_max_temp (55)
+        self.assertGreaterEqual(leg[0].target, 60)
+        self.assertEqual(L.water_plan_until(slots, NOW, 25, NOW - timedelta(hours=1), 50, P), [])

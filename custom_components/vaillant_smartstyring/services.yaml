@@ -44,3 +44,6 @@ scop_reset:
   name: Nulstil målt SCOP
 learning_reset:
   name: Nulstil selvlæring (COP og varmebehov)
+home_now:
+  name: Jeg er hjemme
+  description: Afslutter fravær med det samme, genoptager normal drift og varmer brugsvand nu, hvis beholderen er under basis.

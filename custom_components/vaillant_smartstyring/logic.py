@@ -250,7 +250,7 @@ def _half(x: float) -> float:
 
 def room_target(state: str, base: float, room: float | None, p: dict) -> float:
     if state == "ude":
-        t = max(base - p["ude_saenkning"], p["ude_min_rumtemp"])
+        t = min(p["ude_min_rumtemp"], base)          # fast fraværstemperatur (aldrig over basis)
     elif state == "billig" and (room is None or room < p["max_rumtemp"]):
         t = base + p["rum_billig_tillaeg"]
     elif state == "forvarm" and (room is None or room < p["max_rumtemp"]):
@@ -296,7 +296,8 @@ def water_target(state: str, plan_on: bool, locked_until: datetime | None,
     b = p["varmt_vand_basis"]
     plan = plan_on and state in LEVELS
     if state == "ude":
-        t = b - p["ude_vand_saenkning"]
+        # brugsvandet er slukket under fravær (HwcOpMode off); målet røres kun ved opladning før hjemkomst
+        t = locked_target if (locked_until and locked_until > now) else b
     elif plan:
         t = locked_target if (locked_until and locked_until > now) else p["vand_hold_temp"]
     elif state in ("billig", "forvarm"):
@@ -313,7 +314,7 @@ def reason(state: str, wanted: str, prot: str, *, pause_until, energyintegral, o
     txt = {
         "fra": "Smart prisstyring er slukket – VRC700 røres ikke",
         "pause": f"Pauset til {pause_until}",
-        "ude": "Ude/ferie – sænket temperatur",
+        "ude": "Fravær – fraværstemperatur, brugsvand slukket",
         "billig": "Billig strøm – lagrer varme",
         "dyr": "Dyr strøm – sparer",
         "forvarm": "Forvarmer før dyr periode eller kulde",
@@ -357,20 +358,44 @@ def water_plan(slots: list[Slot], now: datetime, storage_temp: float,
                deadlines: list[tuple[int, int, float]], p: dict) -> list[WaterBlock]:
     """deadlines: [(time h, min, krævet temp)]. Billigste opvarmningsblok før hver frist."""
     nowts = now.timestamp()
-    seen, q = set(), []
-    for s in sorted(slots, key=lambda x: x.start):
-        t0 = s.start.timestamp()
-        if t0 not in seen and s.end.timestamp() > nowts:
-            seen.add(t0)
-            q.append((t0, s.price))
-    loss, rate, kwhk = p["vand_afkoling"], p["vand_opvarmning"], p["vand_kwh_pr_k"]
-    W, Tmax = p["vand_soegevindue"] * 3600, p["vand_max_temp"]
+    q = _price_queue(slots, nowts)
     dl = []
     for hh, mm, tk in deadlines:
         for off in (0, 1, 2):
             D = (now.replace(hour=hh, minute=mm, second=0, microsecond=0) + timedelta(days=off)).timestamp()
             if nowts < D <= nowts + 30 * 3600:
                 dl.append((D, tk))
+    return _plan_deadlines(q, nowts, storage_temp, dl, p)
+
+
+def _price_queue(slots: list[Slot], nowts: float) -> list[tuple[float, float]]:
+    seen, q = set(), []
+    for s in sorted(slots, key=lambda x: x.start):
+        t0 = s.start.timestamp()
+        if t0 not in seen and s.end.timestamp() > nowts:
+            seen.add(t0)
+            q.append((t0, s.price))
+    return q
+
+
+def water_plan_until(slots: list[Slot], now: datetime, storage_temp: float, deadline: datetime,
+                     required: float, p: dict) -> list[WaterBlock]:
+    """Én opvarmning til ``required`` °C senest ``deadline`` (fx hjemkomst), i billigste kvarterer.
+
+    Tom liste, så længe fristen ligger længere ude end søgevinduet (+1 t): så er der intet at planlægge endnu.
+    ``vand_max_temp`` hæves om nødvendigt, så fx legionella kan nås.
+    """
+    nowts, D = now.timestamp(), deadline.timestamp()
+    if D <= nowts or D - nowts > (p["vand_soegevindue"] + 1) * 3600:
+        return []
+    pw = {**p, "vand_max_temp": max(p["vand_max_temp"], required + 3)}
+    return _plan_deadlines(_price_queue(slots, nowts), nowts, storage_temp, [(D, required)], pw)
+
+
+def _plan_deadlines(q: list[tuple[float, float]], nowts: float, storage_temp: float,
+                    dl: list[tuple[float, float]], p: dict) -> list[WaterBlock]:
+    loss, rate, kwhk = p["vand_afkoling"], p["vand_opvarmning"], p["vand_kwh_pr_k"]
+    W, Tmax = p["vand_soegevindue"] * 3600, p["vand_max_temp"]
     tc, Tc, out = nowts, storage_temp, []
     for D, Treq in sorted(dl):
         Tpred = Tc - loss * (D - tc) / 3600
@@ -451,3 +476,48 @@ def legionella_plan(known: list[Slot], tomorrow: list[Slot], forecast: list[Slot
     if best:
         return datetime.fromtimestamp(best[1], now.tzinfo)
     return now if nowts > senest else None
+
+
+# --------------------------------------------------------------------------
+# Fravær med hjemkomsttidspunkt
+# --------------------------------------------------------------------------
+ARRIVAL_LEAD = timedelta(hours=1)   # huset skal være varmt en time før ankomst (timeopløsning i planen)
+ARRIVAL_HOLD = timedelta(hours=2)   # og blive ved basis de første timer efter
+ARRIVAL_LO = -0.5                   # højst 0,5 K under basis ved hjemkomst
+
+
+def away_bounds(starts: list[datetime], bases: list[float], home_at: datetime, away_temp: float,
+                lo: float, hi: float, comfort: float) -> list[tuple[float, float, float]]:
+    """(lo, hi, komfortvægt) pr. plantime under fravær. ``bases`` er timens basis (dag/nat).
+
+    Før hjemkomst må rummet falde til fraværstemperaturen uden komfortstraf og ikke varmes over
+    basis (huset er tomt); planen vælger selv, hvornår og i hvilke billige timer der genopvarmes.
+    Timer der slutter efter ``home_at`` − 1 t skal være højst 0,5 K under basis; derefter gælder
+    det normale bånd.
+    """
+    out = []
+    for t, base in zip(starts, bases):
+        end = t + timedelta(hours=1)
+        if end <= home_at - ARRIVAL_LEAD:
+            out.append((min(away_temp - base, 0.0), min(hi, 0.0), 0.0))   # tomt hus: aldrig over basis
+        elif t < home_at + ARRIVAL_HOLD:
+            out.append((max(lo, ARRIVAL_LO), hi, comfort))
+        else:
+            out.append((lo, hi, comfort))
+    return out
+
+
+def reheat_hours(delta_k: float, cap: float, a: float, qmax: float, t_in: float, t_out: float) -> float:
+    """Skøn over timer til at hæve huset ``delta_k`` K (uden plan): ekstra varme / overskudseffekt, +25 %."""
+    if delta_k <= 0:
+        return 0.0
+    hold = max(a * (t_in - t_out), 0.0)
+    spare = max(qmax - hold, 0.5)
+    return round(cap * delta_k / spare * 1.25 + 0.5, 1)
+
+
+def legionella_due(last: datetime | None, home_at: datetime, p: dict) -> bool:
+    """Skal beholderen have legionella før hjemkomst? (Vinduet er åbnet ved hjemkomst, eller aldrig kørt.)"""
+    if last is None:
+        return True
+    return (home_at - last) >= timedelta(days=p["legionella_interval"] - p["legionella_vindue"])

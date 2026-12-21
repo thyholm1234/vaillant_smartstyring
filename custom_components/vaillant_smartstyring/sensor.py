@@ -25,6 +25,7 @@ SENSORS = [
     ("water_plan", "VP vand plan", None, None),
     ("cheapest_block", "VP billigste vandblok start", None, SensorDeviceClass.TIMESTAMP),
     ("pause_until", "VP pause til", None, SensorDeviceClass.TIMESTAMP),
+    ("away_status", "VP fravær status", None, None),
 ]
 # talværdier med langtidsstatistik (som de tidligere skabelonsensorer)
 SENSOR_MEASURED = {"rank", "target_day", "target_night", "target_water", "next_dear_avg", "forvarm_ratio",
@@ -228,6 +229,8 @@ class VSensor(VaillantEntity, SensorEntity):
         if self._key == "state":
             d = self.coordinator.data or {}
             return {"onsket": d.get("wanted"), "beskyttelse": d.get("protection")}
+        if self._key == "away_status":
+            return (self.coordinator.data or {}).get("away") or {}
         return None
 
 

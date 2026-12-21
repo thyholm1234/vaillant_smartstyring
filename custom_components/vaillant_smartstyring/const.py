@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "vaillant_smartstyring"
-PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "time", "select", "text", "button"]
+PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "time", "datetime", "select", "text", "button"]
 
 CONF_MQTT_PREFIX = "mqtt_prefix"
 CONF_CIRCUIT = "circuit"
@@ -59,9 +59,8 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("vejr_horisont", "VP vejr horisont", 3, 24, 1, "h", 12),
     ("vand_blok_timer", "VP vand blok timer", 1, 6, 0.5, "h", 2),
     ("vand_min_interval", "VP vand min interval", 4, 48, 1, "h", 20),
-    ("ude_saenkning", "VP ude sænkning", 0, 8, 0.5, "°C", 3),
-    ("ude_min_rumtemp", "VP ude min rumtemp", 8, 20, 0.5, "°C", 15),
-    ("ude_vand_saenkning", "VP ude vand sænkning", 0, 20, 1, "°C", 10),
+    # fravær (switch vp_ude): fast rumtemperatur, brugsvand slukket; nøglen er bevaret fra den gamle "ude min rumtemp"
+    ("ude_min_rumtemp", "VP fraværstemperatur", 8, 20, 0.5, "°C", 15),
     ("veto_temp", "VP veto temp", 5, 30, 0.5, "°C", 21),
     ("forvarm_timer_for_dyr_periode", "VP forvarm timer før dyr periode", 0.5, 6, 0.5, "h", 2),
     ("forvarm_min_prisforhold", "VP forvarm min. prisforhold", 1, 3, 0.05, "x", 1.25),
@@ -114,7 +113,7 @@ SWITCHES: list[tuple[str, str, bool]] = [
     ("prisforvarmning", "VP prisforvarmning", False),
     ("vand_plan", "VP vand plan", False),
     ("vand_billigste_blok", "VP vand billigste blok", False),
-    ("ude", "VP ude", False),
+    ("ude", "VP fravær", False),
     ("brug_vrc_rumfoeler", "VP brug VRC700-rumføler", False),
     ("legionella", "VP legionella", False),
     ("stop_radiatorpumpe_under_varmt_vand", "VP stop radiatorpumpe under varmt vand", False),
@@ -168,7 +167,11 @@ TEXTS: list[tuple[str, str, int, str]] = [
     (f"uge_{k}", f"VP uge {n}", 80, "") for k, n in
     (("mandag", "Mandag"), ("tirsdag", "Tirsdag"), ("onsdag", "Onsdag"), ("torsdag", "Torsdag"),
      ("fredag", "Fredag"), ("lordag", "Lørdag"), ("sondag", "Søndag"))
-] + [("radiatorpumpe_effekt_flow_kort", "VP radiatorpumpe effekt-flow kort", 120, "2:0,16.5:1000")]
+] + [("radiatorpumpe_effekt_flow_kort", "VP radiatorpumpe effekt-flow kort", 120, "2:0,16.5:1000"),
+       ("besked_tjeneste", "VP besked-tjeneste", 80, "")]   # fx notify.mobile_app_telefon; tom = HA-notifikation
+
+# Dato og klokkeslæt: key, navn (gemmes i koordinatoren, se datetime.py)
+DATETIMES: list[tuple[str, str]] = [("hjemkomst", "VP hjemkomst")]
 
 # Rå ebusd-værdier: nøgle → (kreds: 'hmu' | 'c', parameter i små bogstaver)
 RAW: dict[str, tuple[str, str]] = {

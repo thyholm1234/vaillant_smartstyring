@@ -11,6 +11,7 @@ BUTTONS = [
     ("genoptag", "VP genoptag", "mdi:play", "async_resume"),
     ("stop_saerfunktion", "VP stop særfunktion", "mdi:stop", "async_stop_special"),
     ("hent_alt", "VP hent alt", "mdi:refresh", None),
+    ("jeg_er_hjemme", "VP jeg er hjemme", "mdi:home-import-outline", "async_home_now"),
 ]
 
 

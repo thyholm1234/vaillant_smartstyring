@@ -23,13 +23,15 @@ from . import legacy
 from . import plan as mpc
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
                     CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_TOMORROW,
-                    CONF_WEATHER,
+                    CONF_WEATHER, DATETIMES,
                     DOMAIN, INTEGRATORS, LOCAL_SELECTS, NUMBERS, PARAM_LIMITS, PERIODS, RAW, STR_RAW,
                     SWITCHES, TEXTS, TIMES, WINDOWS)
 from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+AWAY_DEFAULT = {"active": False, "hwc_prev": None, "hwc_off": False, "water_done_for": None,
+                "reheat_notified_for": None}
 
 
 def _num(hass: HomeAssistant, entity_id: str, default: float | None = None) -> float | None:
@@ -65,6 +67,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.p: dict[str, float] = {k: d for k, _n, _a, _b, _s, _u, d in NUMBERS}
         self.sw: dict[str, bool] = {k: d for k, _n, d in SWITCHES}
         self.times: dict[str, str] = {k: d for k, _n, d in TIMES}
+        self.datetimes: dict[str, datetime | None] = {k: None for k, _n in DATETIMES}
+        # fravær: aktiv, varmtvandets driftsform før fravær, og hvad der er gjort for en given hjemkomst (ts)
+        self.away: dict[str, Any] = dict(AWAY_DEFAULT)
         # intern tilstand
         self.pause_until: datetime | None = None
         self.lock_target: float = 50
@@ -154,6 +159,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if sv.get(k):
                 setattr(self, k, dt_util.parse_datetime(sv[k]))
         self.lock_target = sv.get("lock_target", self.lock_target)
+        for k, v in (sv.get("datetimes") or {}).items():
+            if k in self.datetimes and v:
+                self.datetimes[k] = dt_util.parse_datetime(v)
+        self.away.update({k: v for k, v in (sv.get("away") or {}).items() if k in AWAY_DEFAULT})
         if sv.get("seeded"):
             self._seed.clear()
         self._fresh = not sv            # intet gemt endnu: første start (gammelt setup kan importeres)
@@ -213,6 +222,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "curve_at": iso(self.curve_at), "curve_last": self.curve_last,
             "leg_last": iso(self.leg_last), "leg_attempt": iso(self.leg_attempt),
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
+            "datetimes": {k: iso(v) for k, v in self.datetimes.items()}, "away": self.away,
             "seeded": not self._seed, "ctrl_since": iso(self.ctrl_since),
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
@@ -392,7 +402,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                               for d in self.bt_days[-30:]]}
 
     async def _make_plan(self, now: datetime, slots: list[logic.Slot], outside: float | None,
-                         room: float | None) -> list[mpc.PlanStep]:
+                         room: float | None, away: tuple[datetime, float] | None = None) -> list[mpc.PlanStep]:
         """Plan for op til 48 t. Genberegnes pr. kvarter (eller ved ændrede forudsætninger)."""
         p = self.p
         if outside is None or not slots:
@@ -413,6 +423,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         fmin = _num(self.hass, self.raw_entity("hc1min"), 25) or 25
         fmax = _num(self.hass, self.raw_entity("hc1max"), 55) or 55
         wind_now, cloud_now = self._wx_now(now)
+        # under fravær regnes alt mod dagbasis (én fast reference, så dag/nat-skift ikke ligner et temperaturspring)
+        tin = (lambda _t: p["rum_dag_basis"]) if away is not None else self._tin_set
         hours: list[mpc.PlanHour] = []
         for k in range(48):
             t = start + timedelta(hours=k)
@@ -432,17 +444,21 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.hass.config.latitude, self.hass.config.longitude, mid), cloud)
             tf = logic.flow_temp_for(to, fmin, fmax, p["balancetemperatur"])
             hours.append(mpc.PlanHour(t, sum(pr) / len(pr), self.cop_learner.cop(to, tf, logic.cop_at),
-                                      self.demand.predict(self._tin_set(mid), to, wind, sun)))
+                                      self.demand.predict(tin(mid), to, wind, sun)))
         if len(hours) < 6:
             return []
         pp = self._plan_params()
-        x0 = (room - self._tin_set(now)) if room is not None else self._plan_x0
-        rc = self.rc if (self.rc and self.rc.get("two") and room is not None) else None
+        bounds = None
+        if away is not None:      # fravær: lav bund og ingen komfortstraf indtil hjemkomst (1-knude-planen)
+            bounds = logic.away_bounds([h.start for h in hours], [p["rum_dag_basis"]] * len(hours),
+                                       away[0], away[1], pp["lo"], pp["hi"], pp["comfort"])
+        x0 = (room - tin(now)) if room is not None else self._plan_x0
+        rc = self.rc if (self.rc and self.rc.get("two") and room is not None and bounds is None) else None
         xm0 = x0
         if rc and self._plan_xm0 is not None:
             xm0 = self._plan_xm0 + 0.5 * (x0 - self._plan_x0)
         key = (now.timestamp() // 900, round(x0, 1), round(xm0, 1), tuple(sorted(pp.items())), len(hours),
-               hours[0].price, rc and (rc["ca"], rc["h"], rc["cm"]))
+               hours[0].price, rc and (rc["ca"], rc["h"], rc["cm"]), away and (away[0].timestamp(), away[1]))
         if key == self._plan_key and self.plan_steps:
             return self.plan_steps
         if rc:
@@ -451,7 +467,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], **kw))
         else:
             self.plan_steps = await self.hass.async_add_executor_job(
-                lambda: mpc.plan(hours, x0, **pp))
+                lambda: mpc.plan(hours, x0, bounds=bounds, **pp))
         self._plan_key = key
         return self.plan_steps
 
@@ -648,6 +664,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if horizon:
             eff_fc = min(self._effective(self._tin_set(t), temp, w or 0.0, c, t) for t, temp, w, c in horizon)
         paused = self.pause_until is not None and self.pause_until > now
+        home_at = await self._away_lifecycle(now, ebus_ok)
         wanted = logic.wanted_state(
             level=level, prot=prot, ude=self.sw["ude"], smart=self.sw["smart_prisstyring"], paused=paused,
             outside=eff_now, forecast_min=eff_fc if eff_fc is not None else self.forecast_min, next_dear=nd[0] if nd else None,
@@ -673,14 +690,21 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._plan_x0 = prev[0].x_end
                     self._plan_xm0 = prev[0].xm_end if self.rc and self.rc.get("two") else None
                 self._plan_hour = hour_key
-            steps = await self._make_plan(now, raw_slots, outside_now, self._room_measured())
+            away_arg = (home_at, p["ude_min_rumtemp"]) if (state == "ude" and home_at) else None
+            steps = await self._make_plan(now, raw_slots, outside_now, self._room_measured(), away_arg)
             got = self._plan_offset(now) if steps else None
-            if got and state in logic.LEVELS and prot == "ok":
+            if got and away_arg:      # planen er regnet mod dagbasis: samme mål dag og nat
+                plan_off = got[0]
+                t_dag = t_nat = min(max(logic._half(p["rum_dag_basis"] + plan_off), t_dag), p["max_rumtemp"])
+            elif got and state in logic.LEVELS and prot == "ok":
                 plan_off = got[0]
                 pp = self._plan_params()
                 t_dag = min(max(logic._half(p["rum_dag_basis"] + plan_off), p["min_rumtemp"]), p["max_rumtemp"])
                 t_nat = min(max(logic._half(p["rum_nat_basis"] + plan_off), p["rum_nat_basis"] + pp["lo"]),
                             p["rum_nat_basis"] + pp["hi"])
+        away_info = None
+        if state == "ude":
+            t_dag, t_nat, away_info = self._away_targets(now, home_at, steps, plan_off, t_dag, t_nat, outside_now)
         t_vand = logic.water_target(state, self.sw["vand_plan"], self.lock_until, self.lock_target, now, p)
         t_dag, t_nat, t_vand = self._gentle(state, t_dag, t_nat, t_vand, now)
         self._off_now = (t_dag - p["rum_dag_basis"]) if plan_off is not None else 0.0
@@ -707,6 +731,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "water_plan": ";".join(b.encode() for b in plan), "cheapest_block": block_start,
             "pause_until": self.pause_until,
         }
+        data.update(await self._away_outputs(now, state, home_at, away_info, dhw_slots, ebus_ok))
 
         x = self._raw()
         self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured(),
@@ -821,6 +846,219 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.lock_until = dt_util.now()
             self._charging = False
             await self._save()
+
+    # ---- fravær med hjemkomst ------------------------------------------------------
+    def _home_at(self, now: datetime) -> datetime | None:
+        h = self.datetimes.get("hjemkomst")
+        return h if (h is not None and h > now) else None
+
+    async def _away_lifecycle(self, now: datetime, ebus_ok: bool) -> datetime | None:
+        """Start/slut på fravær. Returnerer hjemkomsttidspunktet, hvis fraværet er aktivt og har et."""
+        a = self.away
+        home = self.datetimes.get("hjemkomst")
+        if self.sw["ude"] and home is not None and home <= now:
+            if a["active"]:                       # hjemkomsttidspunktet er nået: normal drift
+                self.sw["ude"] = False
+                await self._logbook("Varmepumpe", f"Fravær slut ved hjemkomst {dt_util.as_local(home):%d/%m %H:%M}")
+            else:                                 # slået til med en gammel dato: glem den
+                self.datetimes["hjemkomst"] = None
+        if self.sw["ude"] and not a["active"]:
+            if not ebus_ok:
+                return None                       # prøv igen, når eBUS svarer
+            cur = (self.hass.states.get(self.e("hwcopmode")) or _Dummy).state
+            a.update(AWAY_DEFAULT, active=True, hwc_prev=cur if cur in ("auto", "day") else "auto")
+            await self._hwc_off()
+            await self._logbook("Varmepumpe", "Fravær startet – fraværstemperatur, brugsvand slukket")
+            await self._save()
+        elif not self.sw["ude"] and a["active"]:
+            await self._away_end()
+            return None
+        if not a["active"]:
+            return None
+        home_at = self._home_at(now)
+        hts = home_at.timestamp() if home_at else None
+        # hjemkomst udsat (eller fjernet), efter at brugsvandet er tændt for den gamle: sluk igen
+        if (not a["hwc_off"] and not self._charging and a["water_done_for"] != hts
+                and (home_at is None or home_at - now > timedelta(hours=self.p["vand_soegevindue"] + 1))):
+            await self._hwc_off()
+        return home_at
+
+    async def _hwc_off(self) -> None:
+        await self._publish("HwcOpMode", "off")
+        self.away["hwc_off"] = True
+
+    async def _hwc_restore(self) -> None:
+        if self.away["hwc_off"]:
+            await self._publish("HwcOpMode", self.away.get("hwc_prev") or "auto")
+            self.away["hwc_off"] = False
+
+    async def _away_end(self) -> None:
+        await self._hwc_restore()
+        prev = self.away.get("hwc_prev")
+        self.away = dict(AWAY_DEFAULT, hwc_prev=prev)
+        self.datetimes["hjemkomst"] = None        # ryd hjemkomsttid efter brug
+        await self._save()
+
+    def _away_targets(self, now: datetime, home_at: datetime | None, steps: list, plan_off: float | None,
+                      t_dag: float, t_nat: float, outside: float | None) -> tuple[float, float, dict]:
+        """Rummålet under fravær: fraværstemperatur, og genopvarmning før hjemkomst (MPC eller skøn)."""
+        p = self.p
+        fr = p["ude_min_rumtemp"]
+        info: dict[str, Any] = {"reheat_at": None, "expect": None, "planned": plan_off is not None}
+        if home_at is None:
+            return t_dag, t_nat, info
+        if plan_off is not None and steps:
+            ai = next((i for i, s in enumerate(steps)
+                       if s.start + timedelta(hours=1) > home_at - logic.ARRIVAL_LEAD), None)
+            if ai is not None:
+                arr = steps[ai]
+                info["expect"] = round(p["rum_dag_basis"] + arr.x_end, 1)
+                j = ai                            # genopvarmning = den sammenhængende stigning frem mod ankomst
+                while j >= 0 and steps[j].x_end > steps[j].x_start + 0.02:
+                    j -= 1
+                if j < ai:
+                    info["reheat_at"] = steps[j + 1].start
+            return t_dag, t_nat, info
+        pp = self._plan_params()
+        hrs = logic.reheat_hours(p["rum_dag_basis"] - fr, pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
+                                 outside if outside is not None else 0.0)
+        info["reheat_at"] = home_at - logic.ARRIVAL_LEAD - timedelta(hours=hrs)
+        if now >= info["reheat_at"]:              # som planen: op på dagbasis (også om natten) til ankomst
+            t_dag = max(t_dag, logic._half(p["rum_dag_basis"]))
+            t_nat = max(t_nat, logic._half(p["rum_dag_basis"]))
+        return t_dag, t_nat, info
+
+    async def _away_outputs(self, now: datetime, state: str, home_at: datetime | None, info: dict | None,
+                            dhw_slots: list[logic.Slot], ebus_ok: bool) -> dict[str, Any]:
+        """Status for fravær + brugsvand før hjemkomst (opladning og besked)."""
+        p, a = self.p, self.away
+        out = {"away_status": "fra", "away": {"fravaerstemp": p["ude_min_rumtemp"]}}
+        if not a["active"]:
+            return out
+        attrs = out["away"]
+        attrs["hjemkomst"] = home_at.isoformat() if home_at else None
+        if home_at is None or state != "ude":
+            out["away_status"] = "ude"
+            return out
+        hts = home_at.timestamp()
+        # rummet
+        if info:
+            attrs["genopvarmning_start"] = info["reheat_at"].isoformat() if info.get("reheat_at") else None
+            attrs["forventet_temp_ankomst"] = info.get("expect")
+            attrs["planlagt_af"] = "MPC-plan" if info.get("planned") else "skøn (uden plan)"
+        reheating = bool(info and info.get("reheat_at") and info["reheat_at"] <= now)
+        if reheating and a["reheat_notified_for"] != hts:
+            a["reheat_notified_for"] = hts
+            exp = info.get("expect")
+            await self._push("Varmepumpe: genopvarmning startet",
+                             f"Huset varmes op til hjemkomst {self._fmt(home_at)}."
+                             + (f" Forventet ca. {exp:g} °C ved ankomst." if exp is not None else ""))
+            await self._save()
+        # brugsvandet
+        storage = _num(self.hass, self.e("hwcstoragetemp"), 45) or 45
+        leg = bool(self.sw["legionella"]) and logic.legionella_due(self.leg_last, home_at, p)
+        req = float(p["legionella_temp"] if leg else p["varmt_vand_basis"])
+        blocks = logic.water_plan_until(dhw_slots, now, storage, home_at, req, {**p, **self._tank_params()})
+        blk = blocks[0] if blocks else None
+        attrs.update(vand_maal=req, legionella=leg, beholder=storage,
+                     vand_start=(datetime.fromtimestamp(blk.start, now.tzinfo).isoformat()
+                                 if blk and blk.status in ("plan", "nu") else None))
+        done = a["water_done_for"] == hts
+        attrs["vand_klar"] = done
+        if (not done and blk and blk.status in ("plan", "nu") and ebus_ok and not self._charging
+                and blk.start <= now.timestamp() < blk.start + 900):
+            self._charging = True
+            self.hass.async_create_task(self._away_water_run(float(blk.target), leg, hts))
+        if self._charging and not done:
+            out["away_status"] = "varmer brugsvand"
+        elif reheating:
+            out["away_status"] = "genopvarmer" + (" · vand klar" if done else "")
+        else:
+            out["away_status"] = "holder fraværstemperatur"
+        out["reason"] = (f"Fravær til {self._fmt(home_at)} – {out['away_status']}"
+                         + ("" if reheating else f" ({p['ude_min_rumtemp']:g} °C, brugsvand slukket)"))
+        return out
+
+    async def _away_water_run(self, target: float, legionella: bool, hts: float) -> None:
+        """Brugsvand før hjemkomst: tænd varmtvandet igen, oplad til målet og giv besked."""
+        maxtid = int(self.p["legionella_max_tid"] if legionella else 240)
+        now = dt_util.now()
+        try:
+            await self._hwc_restore()
+            if legionella:
+                self.leg_attempt = now
+            self.lock_target, self.lock_until = target, now + timedelta(minutes=maxtid + 30)
+            await self._save()
+            await self.async_request_refresh()
+            for _ in range(36):
+                if _num(self.hass, self.e("hwctempdesired"), 0) == target:
+                    break
+                await asyncio.sleep(5)
+            await self._publish("HwcSFMode", "load")
+            self.last_charged = dt_util.now()
+            await asyncio.sleep(120)
+            reached = False
+            for _ in range(maxtid * 2):
+                if (_num(self.hass, self.e("hwcstoragetemp"), 0) or 0) >= target - 0.5:
+                    reached = True
+                    break
+                if not self.away["active"]:
+                    return
+                await asyncio.sleep(30)
+            self.away["water_done_for"] = hts
+            home = datetime.fromtimestamp(hts, dt_util.get_default_time_zone())
+            if reached:
+                if legionella:
+                    self.leg_last = dt_util.now()
+                await self._push("Varmepumpe: varmt vand klar",
+                                 f"Beholderen er på {target:g} °C{' (legionella gennemført)' if legionella else ''} "
+                                 f"til hjemkomst {self._fmt(home)}.")
+            else:
+                await self._push("Varmepumpe: varmt vand ikke nået",
+                                 f"Beholderen nåede kun {_num(self.hass, self.e('hwcstoragetemp'))} °C af {target:g} °C "
+                                 f"på {maxtid} min. Varmtvandet er tændt igen til hjemkomst {self._fmt(home)}.")
+        finally:
+            self.lock_until = dt_util.now()
+            self._charging = False
+            await self._save()
+
+    async def async_set_datetime(self, key: str, value: datetime | None) -> None:
+        self.datetimes[key] = value
+        await self._save()
+        await self.async_refresh()
+
+    async def async_home_now(self) -> None:
+        """'Jeg er hjemme': afslut fravær nu, normal drift og varmt vand nu (hvis beholderen er under basis)."""
+        was = self.sw["ude"] or self.away["active"]
+        self.sw["ude"] = False
+        if self.away["active"]:
+            await self._away_end()
+        await self.async_refresh()
+        if not was or self._charging:
+            return
+        basis = float(self.p["varmt_vand_basis"])
+        if (_num(self.hass, self.e("hwcstoragetemp"), 0) or 0) < basis - 2:
+            self._charging = True
+            await self._start_charge(basis, dt_util.now() + timedelta(hours=2))
+
+    def _fmt(self, t: datetime) -> str:
+        lt, today = dt_util.as_local(t), dt_util.now().date()
+        day = "i dag" if lt.date() == today else ("i morgen" if lt.date() == today + timedelta(days=1)
+                                                 else f"{lt:%d/%m}")
+        return f"{day} kl. {lt:%H:%M}"
+
+    async def _push(self, title: str, message: str) -> None:
+        """Besked til telefonen via den valgte notify-tjeneste (tekst 'VP besked-tjeneste'), ellers i HA."""
+        svc = (self.texts.get("besked_tjeneste") or "").strip()
+        if svc.startswith("notify."):
+            svc = svc.split(".", 1)[1]
+        if svc and self.hass.services.has_service("notify", svc):
+            try:
+                await self.hass.services.async_call("notify", svc, {"title": title, "message": message})
+                return
+            except Exception:  # noqa: BLE001 – falder tilbage til HA-notifikation
+                _LOGGER.exception("Besked via notify.%s fejlede", svc)
+        await self._notify(title, message)
 
     # ---- små automationer ----------------------------------------------------------
     async def _small_automations(self, x: dict, now: datetime, ebus_ok: bool, data: dict) -> None:

@@ -82,14 +82,30 @@ def _candidates(need: float, x: float, a: float, qmin: float, qmax: float, nq: i
     return sorted(qs)
 
 
+def _hour_bounds(N: int, lo: float, hi: float, comfort: float,
+                 bounds: list[tuple[float, float, float]] | None) -> list[tuple[float, float, float]]:
+    """(lo, hi, komfortvægt) pr. time; ``bounds`` (fx fravær før hjemkomst) erstatter de faste værdier."""
+    if bounds and len(bounds) >= N:
+        return [(min(b[0], b[1]), max(b[0], b[1]), b[2]) for b in bounds[:N]]
+    return [(lo, hi, comfort)] * N
+
+
 def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, a: float,
          qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
          step: float = 0.1, nq: int = 10, load_slope: float = LOAD_SLOPE,
-         load_knee: float = LOAD_KNEE) -> list[PlanStep]:
-    """Optimal plan for de givne timer. ``cap`` kWh/K, ``a`` kW/K, ``qmax``/``qmin`` kWh varme/time."""
+         load_knee: float = LOAD_KNEE, bounds: list[tuple[float, float, float]] | None = None) -> list[PlanStep]:
+    """Optimal plan for de givne timer. ``cap`` kWh/K, ``a`` kW/K, ``qmax``/``qmin`` kWh varme/time.
+
+    ``bounds``: valgfri (lo, hi, komfortvægt) pr. time. Grænsen gælder temperaturen ved timens slut,
+    komfortvægten afvigelsen ved timens start. Bruges til fravær: lav bund og ingen komfortstraf
+    indtil hjemkomst, derefter det normale bånd.
+    """
     if not hours:
         return []
-    lo, hi = min(lo, -step), max(hi, step)
+    hb = _hour_bounds(len(hours), lo, hi, comfort, bounds)
+    lo = min(min(b[0] for b in hb), lo, -step)
+    hi = max(max(b[1] for b in hb), hi, step)
+    hb = [(min(b[0], -step) if not bounds else b[0], max(b[1], step) if not bounds else b[1], b[2]) for b in hb]
     n = int(round((hi - lo) / step)) + 1
     xs = [lo + i * step for i in range(n)]
     cost_kwh = [(h.price + kwh_pen) / max(h.cop, 1.0) for h in hours]
@@ -102,13 +118,15 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
 
     def evaluate(k: int, x: float, q: float, vnext: list[float]) -> float:
         h = hours[k]
+        lk, hk, ck = hb[k]
         xn = x + (q - h.need - a * x) / cap
         pen = 0.0
-        if xn > hi:
-            pen, xn = (xn - hi) * VIOLATION_PENALTY, hi
-        elif xn < lo:
-            pen, xn = (lo - xn) * VIOLATION_PENALTY, lo
-        return cost_kwh[k] * q / load_factor(q, qmax, load_slope, load_knee) + comfort * x * x + pen + _interp(vnext, (xn - lo) / step)
+        if xn > hk:
+            pen = (xn - hk) * VIOLATION_PENALTY
+        elif xn < lk:
+            pen = (lk - xn) * VIOLATION_PENALTY
+        xn = min(max(xn, lo), hi)
+        return cost_kwh[k] * q / load_factor(q, qmax, load_slope, load_knee) + ck * x * x + pen + _interp(vnext, (xn - lo) / step)
 
     for k in range(N - 1, -1, -1):
         h = hours[k]
