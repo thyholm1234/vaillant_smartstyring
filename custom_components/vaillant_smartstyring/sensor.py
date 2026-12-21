@@ -5,6 +5,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import INTEGRATORS, PERIODS, WINDOWS
 
+from .coordinator import NIBE_COUNTERS
 from .entity import VaillantEntity
 
 # key i data, navn, enhed, device_class
@@ -128,17 +129,50 @@ MEASURED = [
 ]
 
 
+# NIBE: samme entity_id'er som det tidligere NIBE-hjælpersetup (bruges af heatpump-hydraulic-card)
+# (sektion, nøgle, navn, enhed, device_class, state_class, object_id)
+NIBE_SENSORS = [
+    ("nibe", "el_effekt", "VP el effekt", "kW", SensorDeviceClass.POWER, M, None),
+    ("nibe", "varmeeffekt_nibe", "VP varmeeffekt NIBE", "kW", SensorDeviceClass.POWER, M, None),
+    ("nibe", "el_time", "VP el time", "kWh", SensorDeviceClass.ENERGY, "total_increasing", None),
+    ("nibe", "varme_time", "VP varme time", "kWh", SensorDeviceClass.ENERGY, "total_increasing", None),
+    ("nibe", "rumvarme_time", "VP rumvarme time", "kWh", SensorDeviceClass.ENERGY, "total_increasing", None),
+    ("nibe", "scop_1_aar", "VP SCOP 1 år", None, None, M, "vp_scop_1_aar"),
+    ("nibe", "scop_10_aar", "VP SCOP 10 år", None, None, M, "vp_scop_10_aar"),
+    ("nibe", "kort_tilstand", "VP kort tilstand", None, None, None, None),
+    ("nibe", "driftsstatus", "VP driftsstatus", None, None, None, None),
+    ("nibe", "mal_forskydning", "VP mål forskydning", "trin", None, M, None),
+]
+SOLAR_SENSORS = [
+    ("solar", "sol_delta_t", "VP sol ΔT", "K", None, M, "vp_sol_delta_t"),
+    ("solar", "sol_status", "VP sol status", None, None, None, None),
+    ("solar", "solvarme_timer_i_dag", "VP solvarme timer i dag", "h", SensorDeviceClass.DURATION, M, None),
+    ("solar", "solfanger_max_24_t", "VP solfanger max 24 t", "°C", SensorDeviceClass.TEMPERATURE, M, None),
+]
+# Vaillant-målinger der ikke giver mening på NIBE (ingen flowmåler, pumpe-% eller opdeling på varmt vand)
+EBUSD_ONLY = {"vf1_afvigelse", "kappe_varmezone", "flow_maal_aktuelt", "flow_afvigelse", "dt_ved_flow_maal",
+              "flow_fra_varme_dt", "anbefalet_pumpe", "flow_ved_konf_pumpe", "pumpe_flow_model", "radiatorkreds_flow",
+              "varmeproduktion_vand", "varme_vand", "scop_livstid_vand", "pump_card_text",
+              "el_opvarmning_i_dag_vrc", "el_varmt_vand_i_dag_vrc"}
+
+
 async def async_setup_entry(hass, entry, async_add_entities):
     from .const import DOMAIN
     c = hass.data[DOMAIN][entry.entry_id]
+    skip = EBUSD_ONLY if c.nibe else set()
     ents: list = [VSensor(c, *s) for s in SENSORS]
-    ents += [VMeasured(c, sec, k, n, u, dc, sc) for sec, k, n, u, dc, sc in MEASURED]
+    ents += [VMeasured(c, sec, k, n, u, dc, sc) for sec, k, n, u, dc, sc in MEASURED if k not in skip]
+    extra = (NIBE_SENSORS if c.nibe else []) + (SOLAR_SENSORS if c.solar_collector else [])
+    ents += [VMeasured(c, sec, k, n, u, dc, sc, oid) for sec, k, n, u, dc, sc, oid in extra]
     # state_class som de tidligere hjælpere (integration: total; utility_meter: total_increasing,
     # dog total + last_reset for beløb), så langtidsstatistikken fortsætter efter migrering
-    ents += [VMeter(c, "integrators", k, n, u, dc, SensorStateClass.TOTAL) for k, n, _s, dc, u in INTEGRATORS]
+    # NIBE: el/varme følger NIBEs timetællere og stiger altid (som det tidligere utility_meter-setup)
+    ents += [VMeter(c, "integrators", k, n, u, dc,
+                    SensorStateClass.TOTAL_INCREASING if (c.nibe and k in NIBE_COUNTERS) else SensorStateClass.TOTAL)
+             for k, n, _s, dc, u in INTEGRATORS]
     ents += [VMeter(c, "periods", k, n, u, dc,
                     SensorStateClass.TOTAL if dc == "monetary" else SensorStateClass.TOTAL_INCREASING, cycle=cyc)
-             for k, n, cyc, _s, dc, u in PERIODS]
+             for k, n, cyc, _s, dc, u in PERIODS if k not in skip]
     for k, n, _h, _s, kind, u in WINDOWS:
         ents.append(VMeter(c, "windows", k, n, u, None, M, sub="mean" if kind == "mean" else "change"))
     ents.append(VPlan(c))
@@ -156,15 +190,15 @@ def _sc(v):
 
 class VMeasured(VaillantEntity, SensorEntity):
     _ent_domain = "sensor"
-    def __init__(self, coordinator, section, key, name, unit, dc, sc) -> None:
-        super().__init__(coordinator, f"m_{key}", name)
+    def __init__(self, coordinator, section, key, name, unit, dc, sc, object_id=None) -> None:
+        super().__init__(coordinator, f"m_{key}", name, object_id)
         self._sec, self._key = section, key
         self._attr_native_unit_of_measurement, self._attr_device_class, self._attr_state_class = unit, _dc(dc), _sc(sc)
 
     @property
     def native_value(self):
         d = self.coordinator.data or {}
-        v = (d if self._sec == "top" else d.get(self._sec, {})).get(self._key)
+        v = (d if self._sec == "top" else (d.get(self._sec) or {})).get(self._key)
         if v is not None and self._attr_device_class == TS:
             return dt_util.as_utc(v)
         return v

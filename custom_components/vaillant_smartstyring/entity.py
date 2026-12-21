@@ -18,6 +18,8 @@ class VaillantEntity(CoordinatorEntity[VaillantCoordinator]):
         # Fast entity_id (vp_…) uafhængigt af enhedsnavn, så dashboards og automationer er portable
         self.entity_id = f"{self._ent_domain}.{object_id or slugify(name)}"
         self._attr_unique_id = f"{coordinator.entry.entry_id}_{key}"
+        nibe = getattr(coordinator, "nibe", False)
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.entry.entry_id)}, name="Vaillant smartstyring",
-            manufacturer="Vaillant", model="VRC700 / ebusd")
+            identifiers={(DOMAIN, coordinator.entry.entry_id)},
+            name="NIBE smartstyring" if nibe else "Vaillant smartstyring",
+            manufacturer="NIBE" if nibe else "Vaillant", model="myUplink" if nibe else "VRC700 / ebusd")

@@ -6,11 +6,13 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFl
 
 from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_MQTT_PREFIX, CONF_PRICE,
                     CONF_TOMORROW, CONF_WEATHER, DEFAULTS, DOMAIN, CONF_FORECAST, CONF_INSTALL,
-                    CONF_POLL, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR)
+                    CONF_POLL, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_BACKEND, BACKENDS,
+                    CONF_NIBE_DEVICE, CONF_NIBE_ENERGY, CONF_SOLAR_COLLECTOR, CONF_SOLAR_TANK, NIBE_DEFAULTS)
 
 
 def _schema(d: dict) -> vol.Schema:
     return vol.Schema({
+        vol.Required(CONF_BACKEND, default=d.get(CONF_BACKEND, "ebusd")): vol.In(BACKENDS),
         vol.Required(CONF_MQTT_PREFIX, default=d[CONF_MQTT_PREFIX]): str,
         vol.Required(CONF_CIRCUIT, default=d[CONF_CIRCUIT]): str,
         vol.Required(CONF_ENTITY_PREFIX, default=d[CONF_ENTITY_PREFIX]): str,
@@ -23,6 +25,10 @@ def _schema(d: dict) -> vol.Schema:
         vol.Optional(CONF_INSTALL, default=d[CONF_INSTALL]): str,
         vol.Optional(CONF_ROOM_SENSOR, default=d[CONF_ROOM_SENSOR]): str,
         vol.Required(CONF_POLL, default=d[CONF_POLL]): bool,
+        vol.Optional(CONF_NIBE_DEVICE, default=d.get(CONF_NIBE_DEVICE, "")): str,
+        vol.Optional(CONF_NIBE_ENERGY, default=d.get(CONF_NIBE_ENERGY, "")): str,
+        vol.Optional(CONF_SOLAR_COLLECTOR, default=d.get(CONF_SOLAR_COLLECTOR, "")): str,
+        vol.Optional(CONF_SOLAR_TANK, default=d.get(CONF_SOLAR_TANK, "")): str,
     })
 
 
@@ -36,6 +42,12 @@ class VaillantFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             if not self.hass.states.get(user_input[CONF_PRICE]):
                 errors[CONF_PRICE] = "price_missing"
+            elif user_input.get(CONF_BACKEND) == "nibe":
+                dev = user_input.get(CONF_NIBE_DEVICE) or NIBE_DEFAULTS[CONF_NIBE_DEVICE]
+                if not self.hass.states.get(f"number.{dev}_offset"):
+                    errors[CONF_NIBE_DEVICE] = "nibe_missing"
+                else:
+                    return self.async_create_entry(title="NIBE varmepumpe", data=user_input)
             elif not self.hass.states.get(f"binary_sensor.{user_input[CONF_ENTITY_PREFIX]}_global_signal"):
                 errors[CONF_ENTITY_PREFIX] = "ebusd_missing"
             else:

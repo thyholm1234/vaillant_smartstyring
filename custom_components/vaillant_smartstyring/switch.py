@@ -3,13 +3,14 @@ from __future__ import annotations
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN, SWITCHES
+from .const import DOMAIN, EBUSD_ONLY_SWITCHES, NIBE_ONLY_SWITCHES, SWITCHES
 from .entity import VaillantEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     c = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(VSwitch(c, k, n) for k, n, _d in SWITCHES)
+    skip = EBUSD_ONLY_SWITCHES if c.nibe else NIBE_ONLY_SWITCHES
+    async_add_entities(VSwitch(c, k, n) for k, n, _d in SWITCHES if k not in skip)
 
 
 class VSwitch(VaillantEntity, SwitchEntity, RestoreEntity):

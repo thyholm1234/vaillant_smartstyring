@@ -73,3 +73,31 @@ def collect(get: Callable[[str], str | None], parse: Callable[[str], datetime | 
     if card:
         st["pump_card"] = card
     return out
+
+
+def adapt_nibe(got: dict, get: Callable[[str], str | None], p: dict) -> None:
+    """Det gamle NIBE-setup regnede rummet i varmeforskydning (trin). Omregn til °C omkring dagbasis.
+
+    ``input_number.vp_rum_dag_basis`` (trin) bliver basisforskydningen; nat, tillæg/fradrag og veto
+    omregnes med 'K pr. trin'. SCOP-start kommer fra NIBEs 10-års tællere (varme/el).
+    """
+    k = got["p"].get("k_pr_trin", p.get("k_pr_trin", 0.4))
+    base = got["p"].get("rum_dag_basis", p.get("rum_dag_basis", 21))
+    half = lambda v: round(v * 2) / 2  # noqa: E731
+    day = _f(get("input_number.vp_rum_dag_basis"))
+    night = _f(get("input_number.vp_rum_nat_basis"))
+    for key in ("rum_dag_basis", "rum_nat_basis"):
+        got["p"].pop(key, None)          # trin, ikke °C
+    if day is not None and -10 <= day <= 10:
+        got["p"]["basis_forskydning"] = float(round(day))
+        if night is not None and -10 <= night <= 10:
+            got["p"]["rum_nat_basis"] = min(max(half(base + (night - day) * k), 10), 24)
+        if (v := _f(get("input_number.vp_veto_forskydning"))) is not None:
+            got["p"]["veto_temp"] = min(max(half(base + (v - day) * k), 5), 30)
+    for key in ("rum_billig_tillaeg", "rum_dyr_fradrag", "forvarm_rumtillaeg"):
+        v = _f(get(f"input_number.vp_{key}"))
+        if v is not None:
+            got["p"][key] = min(max(half(v * k), 0), 3 if key != "forvarm_rumtillaeg" else 2)
+    yh, eh = _f(get("input_number.vp_scop_start_varme")), _f(get("input_number.vp_scop_start_el"))
+    if yh is not None and eh is not None and eh > 0:
+        got["state"]["scop_start"] = {"yh": yh - eh, "eh": eh, "yw": 0.0, "ew": 0.0}

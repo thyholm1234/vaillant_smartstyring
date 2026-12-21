@@ -31,6 +31,34 @@ class Integrator:
         self.total, self.last_ts, self.last_val = d.get("t", 0.0), d.get("ts"), d.get("v")
 
 
+class HourCounter:
+    """Samlet tæller ud fra en kilde der nulstilles hver time (fx NIBEs 'energy … current hour').
+
+    Lægger positive spring til; når kilden falder (ny time), lægges den nye værdi til. Samme
+    grænseflade som ``Integrator`` (``total``, ``update``, ``dump``/``load``).
+    """
+
+    def __init__(self) -> None:
+        self.total = 0.0
+        self.last_ts: float | None = None
+        self.last_val: float | None = None
+
+    def update(self, ts: float, val: float | None) -> float:
+        if val is None:
+            return self.total
+        prev = self.last_val
+        if prev is not None:
+            self.total += (val - prev) if val >= prev else val     # fald = nulstillet (ny time)
+        self.last_val, self.last_ts = val, ts
+        return self.total
+
+    def dump(self) -> dict:
+        return {"t": self.total, "ts": self.last_ts, "v": self.last_val}
+
+    def load(self, d: dict) -> None:
+        self.total, self.last_ts, self.last_val = d.get("t", 0.0), d.get("ts"), d.get("v")
+
+
 def period_key(now: datetime, cycle: str) -> str:
     if cycle == "daily":
         return now.strftime("%Y-%m-%d")
@@ -87,6 +115,9 @@ class Window:
 
     def change(self) -> float | None:
         return round(self.pts[-1][1] - self.pts[0][1], 2) if len(self.pts) >= 2 else None
+
+    def max(self) -> float | None:
+        return round(max(v for _t, v in self.pts), 2) if self.pts else None
 
     def coverage(self, now: float) -> float | None:
         if len(self.pts) < 2:

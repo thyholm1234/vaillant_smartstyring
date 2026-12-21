@@ -16,13 +16,19 @@
           "radiator_power": "Effektmåler på radiatorpumpe (valgfri)",
           "install_date": "Installationsdato ÅÅÅÅ-MM-DD (valgfri, til SCOP)",
           "room_sensor": "Rumtemperatur-sensor (valgfri, forbedrer læring af varmebehov)",
-          "poll_ebusd": "Lad integrationen bede ebusd læse værdier"
+          "poll_ebusd": "Lad integrationen bede ebusd læse værdier",
+          "backend": "Anlæg: ebusd (Vaillant VRC700) eller nibe (NIBE via myUplink)",
+          "nibe_device_prefix": "NIBE: præfiks for enhedens entiteter (tom = udenfor_vvm_310_3x400v)",
+          "nibe_energy_prefix": "NIBE: præfiks for energimålerne (tom = vvm_310_3x400v)",
+          "solar_collector": "Solfanger-temperatur (valgfri; NIBE: BT53 som standard)",
+          "solar_tank": "Solartank bund (valgfri; NIBE: BT54 som standard)"
         }
       }
     },
     "error": {
       "price_missing": "Elpris-sensoren findes ikke",
-      "ebusd_missing": "Kunne ikke finde ebusd (binary_sensor.<præfiks>_global_signal)"
+      "ebusd_missing": "Kunne ikke finde ebusd (binary_sensor.<præfiks>_global_signal)",
+      "nibe_missing": "Kunne ikke finde NIBE (number.<præfiks>_offset)"
     },
     "abort": {
       "already_configured": "Allerede sat op"
@@ -44,7 +50,12 @@
           "radiator_power": "Effektmåler på radiatorpumpe (valgfri)",
           "install_date": "Installationsdato ÅÅÅÅ-MM-DD (valgfri, til SCOP)",
           "room_sensor": "Rumtemperatur-sensor (valgfri, forbedrer læring af varmebehov)",
-          "poll_ebusd": "Lad integrationen bede ebusd læse værdier"
+          "poll_ebusd": "Lad integrationen bede ebusd læse værdier",
+          "backend": "Anlæg: ebusd (Vaillant VRC700) eller nibe (NIBE via myUplink)",
+          "nibe_device_prefix": "NIBE: præfiks for enhedens entiteter (tom = udenfor_vvm_310_3x400v)",
+          "nibe_energy_prefix": "NIBE: præfiks for energimålerne (tom = vvm_310_3x400v)",
+          "solar_collector": "Solfanger-temperatur (valgfri; NIBE: BT53 som standard)",
+          "solar_tank": "Solartank bund (valgfri; NIBE: BT54 som standard)"
         }
       }
     }

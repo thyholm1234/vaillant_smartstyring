@@ -1,13 +1,19 @@
 {
   "domain": "vaillant_smartstyring",
   "name": "Vaillant smartstyring",
-  "version": "1.3.7",
+  "version": "1.4.0",
   "documentation": "https://github.com/thyholm1234/vaillant_smartstyring",
   "issue_tracker": "https://github.com/thyholm1234/vaillant_smartstyring/issues",
   "codeowners": [],
   "config_flow": true,
-  "dependencies": ["mqtt"],
-  "after_dependencies": ["recorder", "stromligning", "weather"],
+  "dependencies": [],
+  "after_dependencies": [
+    "mqtt",
+    "recorder",
+    "stromligning",
+    "weather",
+    "myuplink"
+  ],
   "requirements": [],
   "iot_class": "local_push"
 }

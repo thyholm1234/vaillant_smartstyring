@@ -3,6 +3,8 @@
 Prisstyring og overblik for en **Vaillant-varmepumpe med VRC700**, der er koblet på **ebusd + MQTT**.
 Samler det, der ellers kræver ~60 template-helpere, 14 automationer og 15 scripts, i én integration med opsætning i UI.
 
+**NIBE (myUplink)** understøttes også (vælg anlæg `nibe` ved opsætning) – se [NIBE](#nibe-myuplink).
+
 Elprisen hentes fra en sensor med en `prices`-attribut (kvartpriser). Testet med [Strømligning](https://github.com/Stromligning/home-assistant).
 
 ## Funktioner
@@ -57,6 +59,31 @@ Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever gen
 - **Varmtvandsbeholder:** afkøling (målt i hvile over mindst 45 min, uden tapning) læres af følerens målinger, og hver opvarmning regnes som `tid = fast + pr. K` og `el = fast + pr. K` (opstart tæller med). Målt walk-forward på 5 åbne anlæg fra HeatpumpMonitor.org (`tools/tank_backtest.py`): varighedsfejl 10 min mod 57 min med faste værdier, el-fejl 24 % mod 402 %. De indstillede værdier (*VP vand afkoling/opvarmning/kwh pr k*) er a priori og trækkes ud, efterhånden som der kommer data; vandplanen bruger de lærte værdier.
 - **Elprisens døgnform:** lærer afvigelsen fra dagsgennemsnittet pr. klokketime (hverdag/weekend). Planen forlænges til 36 t med forventet pris efter de kendte timer, så den ikke tømmer huset lige før en pris, den endnu ikke kender.
 - Sensorer `VP læring …` viser hvad den har lært og hvor sikker den er. Timer med varmt vand springes over.
+
+## NIBE (myUplink)
+Vælg `nibe` som anlæg ved opsætning. Entiteterne findes ud fra to præfiks (standard `udenfor_vvm_310_3x400v` for enhedens sensorer/numbers/selects og `vvm_310_3x400v` for energimålerne fra NIBE-integrationen). Planlægning, selvlæring, fravær, legionella og målere er de samme som for Vaillant; kun læsning og skrivning er anderledes:
+
+| | Vaillant (ebusd) | NIBE (myUplink) |
+|---|---|---|
+| Rum | `Z1DayTemp`/`Z1NightTemp` (°C) | **varmeforskydning** (`number.…_offset`, hele trin): `basisforskydning + (mål − dagbasis) / K pr. trin`. Én værdi – dag- eller natmål vælges efter ugeplanen. |
+| Dag/nat | VRC700's tidsprogram | `VP natsænkning` + `VP uge mandag…søndag` (fx `05:30-22:00`); slukket = dag hele døgnet |
+| Varmt vand | `HwcTempDesired` | stop-/starttemperatur for niveau **Normal** (start = stop − `VP vand hysterese`); `hot_water_demand` sættes til Normal |
+| Opladning / legionella | `HwcSFMode = load` | starttemperaturen lægges 1 K under stop, til målet er nået (højst 3 t) |
+| Brugsvand slukket (fravær) | `HwcOpMode = off` | stop/start sættes til 25/20 °C |
+| El og varme | integreret effekt | NIBEs timetællere (`… current hour`) – samme tal som myUplink |
+| Quick veto | VRC700 | rummålet = `VP veto temp` i `VP veto timer` timer |
+
+**Skyggedrift:** når `VP smart prisstyring` er slukket, skrives intet til NIBE (kun basisværdierne én gang ved slukning). Integrationen måler, lærer og planlægger stadig, og ændringer i myUplink-appen (forskydning, stop-temperatur, hysterese) bliver nye basisværdier.
+
+`VP K pr. trin` (standard 0,4): NIBE angiver ca. 1 trin pr. grad for gulvvarme og 2–3 trin pr. grad for radiatorer. Rumføler er valgfri (indstilling *Rumtemperatur-sensor*); uden den regnes der på modellen alene.
+
+Ekstra entiteter med NIBE (samme id'er som et tidligere NIBE-hjælpersetup, så fx `heatpump-hydraulic-card` virker uændret): `sensor.vp_kort_tilstand`, `vp_driftsstatus`, `vp_mal_forskydning`, `vp_el_effekt`, `vp_varmeeffekt_nibe`, `vp_el_time`/`vp_varme_time`/`vp_rumvarme_time`, `vp_scop_1_aar`, `vp_scop_10_aar` og `binary_sensor.vp_afrimning`, `vp_ventil_varmt_vand`, `vp_varmt_vand_engangshaevning`, `vp_dagperiode`.
+
+**Solvarme** (begge anlæg, når en solfanger-sensor er sat; NIBE bruger BT53/BT54 som standard): `sensor.vp_sol_delta_t`, `vp_sol_status`, `vp_solvarme_timer_i_dag`, `vp_solfanger_max_24_t` og `binary_sensor.vp_solvarme_aktiv` (start/stop-ΔT fra NIBE, ellers 8/4 K).
+
+**Spejlede hjælpere:** findes `input_boolean.vp_smart_prisstyring`, `vp_ude`, `vp_natsaenkning` (m.fl.), følger de integrationens kontakter begge veje, så kort og automationer der peger på dem virker uændret.
+
+**Migrering fra NIBE-hjælpersetup:** ved første start overtages værdierne; rum i trin omregnes (`vp_rum_dag_basis` → basisforskydning, nat/tillæg/fradrag/veto med K pr. trin), og SCOP-start tages fra `vp_scop_start_varme/el`. Dashboardet til NIBE laves med `python3 tools/nibe_dashboard.py` (oversætter ebusd-entiteter og fjerner kort, anlægget ikke har).
 
 ## Forudsætninger
 - Home Assistant med **MQTT** og **ebusd** (MQTT-integration slået til), så sensorer som `sensor.heating_ebusd_hmu_flowtemp` og `sensor.heating_ebusd_700_z1daytemp` findes. Skrivning sker på `ebusd/<kreds>/<parameter>/set`.

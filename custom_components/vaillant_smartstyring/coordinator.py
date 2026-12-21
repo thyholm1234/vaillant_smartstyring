@@ -20,8 +20,10 @@ from . import derived as drv
 from . import backtest as bt
 from . import advisor, house, learning, logic, metrics, schedule
 from . import legacy
+from . import nibe
 from . import plan as mpc
-from .const import (CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
+from .const import (CONF_BACKEND, CONF_NIBE_DEVICE, CONF_NIBE_ENERGY, CONF_SOLAR_COLLECTOR, CONF_SOLAR_TANK,
+                    NIBE_DEFAULTS, CONF_CIRCUIT, CONF_ENTITY_PREFIX, CONF_FORECAST, CONF_INSTALL, CONF_MQTT_PREFIX,
                     CONF_POLL, CONF_PRICE, CONF_RAD_POWER, CONF_RAD_SWITCH, CONF_ROOM_SENSOR, CONF_TOMORROW,
                     CONF_WEATHER, DATETIMES,
                     DOMAIN, INTEGRATORS, LOCAL_SELECTS, NUMBERS, PARAM_LIMITS, PERIODS, RAW, STR_RAW,
@@ -30,6 +32,12 @@ from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+# NIBE: integratorer der i stedet følger NIBEs timetællere (rå nøgle i _raw)
+NIBE_COUNTERS = {"elforbrug_malt": "el_h", "varme_malt": "heat_h", "rumvarme_malt": "heat_hc_h"}
+# input_boolean-hjælpere der spejles begge veje til integrationens kontakter (hvis de findes),
+# så dashboards/kort der peger på dem virker uændret
+MIRROR_KEYS = ("smart_prisstyring", "ude", "natsaenkning", "vand_plan", "legionella", "prisforvarmning",
+               "vejr_forvarmning", "vand_billigste_blok")
 AWAY_DEFAULT = {"active": False, "hwc_prev": None, "hwc_off": False, "water_done_for": None,
                 "reheat_notified_for": None, "recover_until": None, "since": None}
 
@@ -63,6 +71,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.install_date: str = c.get(CONF_INSTALL) or ""
         self.do_poll: bool = c.get(CONF_POLL, True)
         self.room_sensor: str = c.get(CONF_ROOM_SENSOR) or ""
+        # anlæg: Vaillant via ebusd (standard) eller NIBE via myUplink
+        self.nibe: bool = c.get(CONF_BACKEND, "ebusd") == "nibe"
+        self.ids: dict[str, str] = {}
+        if self.nibe:
+            self.ids = nibe.entity_ids(c.get(CONF_NIBE_DEVICE) or NIBE_DEFAULTS[CONF_NIBE_DEVICE],
+                                       c.get(CONF_NIBE_ENERGY) or NIBE_DEFAULTS[CONF_NIBE_ENERGY])
+            self.do_poll = False
+        self.solar_collector: str = c.get(CONF_SOLAR_COLLECTOR) or (self.ids.get("bt53", "") if self.nibe else "")
+        self.solar_tank: str = c.get(CONF_SOLAR_TANK) or (self.ids.get("bt54", "") if self.nibe else "")
         # indstillinger (genskabes af number/switch/time-entiteter via RestoreEntity)
         self.p: dict[str, float] = {k: d for k, _n, _a, _b, _s, _u, d in NUMBERS}
         self.sw: dict[str, bool] = {k: d for k, _n, d in SWITCHES}
@@ -104,14 +121,27 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_written: dict[str, float] = {}
         self._charging = False
         # første start: basisværdier hentes fra VRC700 (nøgle -> ebusd-entitet), så intet ændres brat
-        self._seed: dict[str, str] = {"rum_dag_basis": "z1daytemp", "rum_nat_basis": "z1nighttemp",
-                                      "varmt_vand_basis": "hwctempdesired"}
+        self._seed: dict[str, str] = ({"basis_forskydning": self.ids["offset"],
+                                       "varmt_vand_basis": self.ids["stop_normal"]} if self.nibe else
+                                      {"rum_dag_basis": self.e("z1daytemp"), "rum_nat_basis": self.e("z1nighttemp"),
+                                       "varmt_vand_basis": self.e("hwctempdesired")})
         self.ctrl_since: datetime | None = None      # første gang styringen var aktiv (indkøring)
         self._slew: dict[str, tuple[float, datetime | None]] = {}
         # valg/tekster/målere/tilstand der ikke er HA-entiteter
         self.sel: dict[str, str] = {k: d for k, _n, _o, d in LOCAL_SELECTS}
         self.texts: dict[str, str] = {k: d for k, _n, _m, d in TEXTS}
         self.integrators = {k: metrics.Integrator() for k, *_ in INTEGRATORS}
+        if self.nibe:      # NIBEs egne timetællere (kWh i indeværende time) i stedet for integreret effekt
+            for k in NIBE_COUNTERS:
+                self.integrators[k] = metrics.HourCounter()
+        # NIBE: tvungen opladning, quick veto, skyggedrift/spejling og solvarme
+        self.veto_until: datetime | None = None
+        self._force_until: datetime | None = None
+        self._nibe_active = False
+        self._sol_on = False
+        self.sol_hours = metrics.Integrator()
+        self.sol_day = metrics.PeriodMeter("daily")
+        self.sol_max = metrics.Window(24)
         self.periods = {k: metrics.PeriodMeter(cyc) for k, _n, cyc, *_ in PERIODS}
         self.windows = {k: metrics.Window(h) for k, _n, h, *_ in WINDOWS}
         self.pump_card: dict[int, float] = {}
@@ -140,17 +170,26 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def signal_entity(self) -> str:
+        if self.nibe:
+            return self.ids["connected"]
         return f"binary_sensor.{self.ep}_global_signal"
 
     def raw_entity(self, key: str) -> str:
+        """Entitet for en rå værdi (fælles nøgler for begge anlæg; tom streng hvis anlægget ikke har den)."""
+        if self.nibe:
+            return self.ids.get(key, "")
+        if key == "hwcopmode":
+            return self.e("hwcopmode")
+        if key not in RAW:
+            return ""
         kind, name = RAW[key]
         return self.e(name, kind == "hmu")
 
     def watched(self) -> list[str]:
-        ids = [self.price_entity, self.tomorrow_entity, self.signal_entity,
-               *(self.raw_entity(k) for k in ("outside", "room", "energyintegral", "power", "status", "storage",
-                                              "hwcdesired", "curve"))]
-        return ids
+        keys = ("outside", "energyintegral", "power", "storage", "hwcdesired", "curve") + (
+            ("priority", "freq", "offset", "boost") if self.nibe else ("room", "status"))
+        return [e for e in (self.price_entity, self.tomorrow_entity, self.signal_entity,
+                            *(self.raw_entity(k) for k in keys)) if e]
 
     # ---- livscyklus ------------------------------------------------------
     async def async_setup(self) -> None:
@@ -163,6 +202,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if k in self.datetimes and v:
                 self.datetimes[k] = dt_util.parse_datetime(v)
         self.away.update({k: v for k, v in (sv.get("away") or {}).items() if k in AWAY_DEFAULT})
+        nb = sv.get("nibe") or {}
+        if nb.get("veto_until"):
+            self.veto_until = dt_util.parse_datetime(nb["veto_until"])
+        self._nibe_active = bool(nb.get("active"))
+        self._sol_on = bool(nb.get("sol_on"))
+        self.sol_hours.load(nb.get("sol_hours") or {})
+        self.sol_day.load(nb.get("sol_day") or {})
+        self.sol_max.load(nb.get("sol_max") or [])
         if sv.get("seeded"):
             self._seed.clear()
         self._fresh = not sv            # intet gemt endnu: første start (gammelt setup kan importeres)
@@ -188,6 +235,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if k in sv.get("windows", {}):
                 w.load(sv["windows"][k])
         self._unsubs.append(async_track_state_change_event(self.hass, self.watched(), self._changed))
+        self._unsubs.append(async_track_state_change_event(
+            self.hass, [f"input_boolean.vp_{k}" for k in MIRROR_KEYS], self._mirror_in))
         if self.do_poll:
             for every, lst in ((1, POLL_FAST), (5, POLL_MID), (15, POLL_SLOW), (60, POLL_TIMERS)):
                 self._unsubs.append(async_track_time_interval(
@@ -213,6 +262,28 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _changed(self, _event: Event) -> None:
         self.hass.async_create_task(self.async_request_refresh())
 
+    @callback
+    def _mirror_in(self, event: Event) -> None:
+        """En spejlet input_boolean blev ændret (fx fra et kort): overtag værdien."""
+        new = event.data.get("new_state")
+        key = event.data.get("entity_id", "").removeprefix("input_boolean.vp_")
+        if new is None or new.state not in ("on", "off") or key not in self.sw:
+            return
+        val = new.state == "on"
+        if self.sw[key] != val:
+            self.sw[key] = val
+            self.hass.async_create_task(self.async_refresh())
+
+    async def _mirror_out(self) -> None:
+        """Integrationens kontakter → spejlede input_boolean-hjælpere."""
+        for key in MIRROR_KEYS:
+            eid = f"input_boolean.vp_{key}"
+            st = self.hass.states.get(eid)
+            if st is None or st.state not in ("on", "off") or (st.state == "on") == self.sw.get(key):
+                continue
+            await self.hass.services.async_call("input_boolean", "turn_on" if self.sw[key] else "turn_off",
+                                                {"entity_id": eid})
+
     async def _save(self) -> None:
         iso = lambda d: d.isoformat() if d else None  # noqa: E731
         await self._store.async_save({
@@ -223,6 +294,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "leg_last": iso(self.leg_last), "leg_attempt": iso(self.leg_attempt),
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
             "datetimes": {k: iso(v) for k, v in self.datetimes.items()}, "away": self.away,
+            "nibe": {"veto_until": iso(self.veto_until), "active": self._nibe_active, "sol_on": self._sol_on,
+                     "sol_hours": self.sol_hours.dump(), "sol_day": self.sol_day.dump(), "sol_max": self.sol_max.dump()},
             "seeded": not self._seed, "ctrl_since": iso(self.ctrl_since),
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
@@ -279,12 +352,24 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cloud = near[3] if cloud is None else cloud
         return (wind if wind is not None else 0.0), (float(cloud) if cloud is not None else None)
 
+    def _is_day(self, now: datetime) -> bool:
+        """Dagperiode. NIBE: efter ugeplanen (VP uge …) når natsænkning er slået til, ellers altid dag.
+        Vaillant: VRC700's egen tidsplan antages som 06–22."""
+        if not self.nibe:
+            return 6 <= now.hour < 22
+        if not self.sw["natsaenkning"]:
+            return True
+        lt = dt_util.as_local(now)
+        return nibe.in_schedule(self.texts.get(f"uge_{schedule.DAY_KEYS[lt.weekday()]}", ""), lt)
+
     def _tin_set(self, now: datetime) -> float:
-        return self.p["rum_nat_basis"] if (now.hour < 6 or now.hour >= 22) else self.p["rum_dag_basis"]
+        return self.p["rum_dag_basis"] if self._is_day(now) else self.p["rum_nat_basis"]
 
     def _room_measured(self) -> float | None:
         if self.room_sensor:
             return _num(self.hass, self.room_sensor)
+        if self.nibe:
+            return None
         return _num(self.hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None
 
     def _effective(self, t_in: float, t_out: float, wind: float, cloud: float | None, when: datetime) -> float:
@@ -582,6 +667,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return logic.heat_adjust(slots, temps, now, flow_fn, p["cop_vaegt"] / 100, cop_fn=self._cop_fn())
 
     def _raw(self) -> dict[str, Any]:
+        if self.nibe:
+            return self._raw_nibe()
         x: dict[str, Any] = {}
         for k in RAW:
             st = self.hass.states.get(self.raw_entity(k))
@@ -590,6 +677,82 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 x[k] = _num(self.hass, self.raw_entity(k))
         return x
+
+    def _raw_nibe(self) -> dict[str, Any]:
+        """NIBE-værdier oversat til de samme nøgler som ebusd (se derived.py) + NIBE-ekstra."""
+        hass, ids = self.hass, self.ids
+        v = {k: _num(hass, eid) for k, eid in ids.items() if not eid.startswith(("select.", "binary_sensor."))}
+        x: dict[str, Any] = {k: v.get(k) for k in ("power", "flowtemp", "ret", "systemflow", "hc1_desired", "airinlet",
+                                                  "outside", "storage", "starts", "comp_hours", "hwchours",
+                                                  "energyintegral", "curve", "totalenergy", "freq", "priority",
+                                                  "defrost", "addheat", "heatcap", "offset")}
+        x["hwcdesired"] = v.get("stop_normal")
+        x["connected"] = hass.states.is_state(ids["connected"], "on")
+        run = (x["freq"] or 0) > 0
+        heat = (x["heatcap"] or 0) if run else 0.0
+        x["yield"] = max(heat - (x["power"] or 0), 0.0) if run else 0.0
+        pr = int(x["priority"] or 0)
+        x["pumpstate"] = "on" if (run and pr in (30, 40)) else "off"
+        x["status"] = nibe.status(x)
+        x["temp1"], x["temp2"] = x["flowtemp"], x["ret"]          # temperaturløft = BT12 − BT3
+        # ingen opdeling på varme/vand i NIBEs lange tællere: alt regnes som opvarmning
+        p10, c10 = v.get("prod10y"), v.get("cons10y")
+        x["yieldhc"] = (p10 - c10) if None not in (p10, c10) else None
+        x["prhc"], x["yieldhwc"], x["prhwc"] = c10, (0.0 if c10 is not None else None), (0.0 if c10 is not None else None)
+        x["room"] = _num(hass, self.room_sensor) if self.room_sensor else None
+        x["el_h"] = nibe.hour_sum(v.get("el_hc_h"), v.get("el_hw_h"), v.get("el_add_hc_h"), v.get("el_add_hw_h"))
+        x["heat_h"] = nibe.hour_sum(v.get("heat_hc_h"), v.get("heat_hw_h"))
+        x["heat_hc_h"] = v.get("heat_hc_h")
+        for k in ("prod1y", "cons1y", "prod10y", "cons10y", "start_normal", "stop_normal", "storage_low"):
+            x[k] = v.get(k)
+        bst = hass.states.get(ids["boost"])
+        x["boost"] = bst.state if bst else None
+        x["boost_options"] = list(bst.attributes.get("options") or []) if bst else []
+        dem = hass.states.get(ids["demand"])
+        x["demand"] = dem.state if dem else None
+        return x
+
+    def _nibe_outputs(self, x: dict, now: datetime, t_dag: float, t_nat: float) -> dict[str, Any]:
+        p = self.p
+        t = t_dag if self._is_day(now) else t_nat
+        if self.veto_until and self.veto_until > now and self._state in logic.LEVELS:
+            t = p["veto_temp"]
+        p1, c1, p10, c10 = x.get("prod1y"), x.get("cons1y"), x.get("prod10y"), x.get("cons10y")
+        return {
+            "el_effekt": x.get("power"),
+            "varmeeffekt_nibe": round(x["heatcap"], 2) if (x.get("freq") or 0) > 0 and x.get("heatcap") is not None
+            else (0.0 if x.get("heatcap") is not None else None),
+            "el_time": x.get("el_h"), "varme_time": x.get("heat_h"), "rumvarme_time": x.get("heat_hc_h"),
+            "scop_1_aar": round(p1 / c1, 2) if p1 and c1 else None,
+            "scop_10_aar": round(p10 / c10, 2) if p10 and c10 else None,
+            "kort_tilstand": nibe.card_state(x), "driftsstatus": nibe.operation_text(x),
+            "mal_forskydning": nibe.to_offset(t, p["rum_dag_basis"], p["basis_forskydning"], p["k_pr_trin"]),
+            "afrimning": (x.get("defrost") or 0) > 0, "ventil_varmt_vand": int(x.get("priority") or 0) == 20,
+            "varmt_vand_engangshaevning": nibe.boost_active(x.get("boost"), x.get("boost_options")),
+            "dagperiode": self._is_day(now),
+        }
+
+    def _solar(self, now: datetime) -> dict[str, Any] | None:
+        """Solvarme (skøn ud fra solfanger og solartankens bund)."""
+        if not self.solar_collector:
+            return None
+        hass, ts = self.hass, now.timestamp()
+        col, tank = _num(hass, self.solar_collector), _num(hass, self.solar_tank) if self.solar_tank else None
+        dt = round(col - tank, 1) if None not in (col, tank) else None
+        ids = self.ids
+        start = _num(hass, ids.get("sol_start_dt", ""), nibe.SOLAR_START_DT) or nibe.SOLAR_START_DT
+        stop = _num(hass, ids.get("sol_stop_dt", ""), nibe.SOLAR_STOP_DT) or nibe.SOLAR_STOP_DT
+        maxc = _num(hass, ids.get("max_collector", ""), 125) or 125
+        maxt = _num(hass, ids.get("max_tank", ""), 85) or 85
+        cooling = (_num(hass, ids.get("solar_cooling", ""), 0) or 0) > 0
+        self._sol_on = nibe.solar_active(self._sol_on, dt, col, tank, start, stop, maxc, maxt)
+        self.sol_hours.update(ts, 1.0 if self._sol_on else 0.0)
+        self.sol_day.update(now, self.sol_hours.total)
+        self.sol_max.add(ts, col)
+        return {"sol_delta_t": dt, "aktiv": self._sol_on,
+                "sol_status": nibe.solar_text(self._sol_on, dt, col, tank, start, maxc, maxt, cooling),
+                "solvarme_timer_i_dag": round(self.sol_day.value or 0.0, 2),
+                "solfanger_max_24_t": self.sol_max.max()}
 
     async def _refresh_forecast(self) -> None:
         if not self.weather_entity:
@@ -633,14 +796,16 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         raw_slots = self._slots()
         cur_price = _num(hass, self.price_entity)
         ebus_ok = (st := hass.states.get(self.signal_entity)) is not None and st.state == "on"
-        outside = _num(hass, self.e("displayedoutsidetemp"))
-        outside_b = _num(hass, f"sensor.{self.ep}_broadcast_outsidetemp", outside)
-        room = _num(hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None
-        status = (hass.states.get(self.e("rundatastatuscode", True)) or _Dummy).state or ""
+        x = self._raw()
+        outside = _num(hass, self.raw_entity("outside"))
+        outside_b = outside if self.nibe else _num(hass, f"sensor.{self.ep}_broadcast_outsidetemp", outside)
+        room = self._room_measured() if self.nibe else (
+            _num(hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None)
+        status = x.get("status") or ""
         if self._seed and ebus_ok:
             self._seed_basis()
 
-        outside_now = _num(hass, self.e("displayedoutsidetemp"))
+        outside_now = outside
         slots = self._heat_slots(raw_slots, now, outside_now, self._room_flow_fn(), p)
         dhw_slots = self._heat_slots(raw_slots, now, outside_now, lambda _t: p["varmt_vand_basis"] + 5, p)
         heat_now = logic.price_now(slots, now)
@@ -654,9 +819,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         prot = logic.protection(
             self._prot, ebus_ok=ebus_ok, price_ok=cur_price is not None and bool(slots),
-            energyintegral=_num(hass, self.e("energyintegral", True), 0) or 0,
+            energyintegral=_num(hass, self.raw_entity("energyintegral"), 0) or 0,
             outside=outside, status=status,
-            power=_num(hass, self.e("currentconsumedpower", True), 0) or 0, p=p)
+            power=_num(hass, self.raw_entity("power"), 0) or 0, p=p)
         self._prot = prot
 
         wind_now, cloud_now = self._wx_now(now)
@@ -720,15 +885,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hh, mm = (int(x) for x in self.times[key].split(":")[:2])
             deadlines.append((hh, mm, p[tk]))
         pw = {**p, **self._tank_params()}
-        plan = logic.water_plan(dhw_slots, now, _num(hass, self.e("hwcstoragetemp"), 45) or 45, deadlines, pw)
+        plan = logic.water_plan(dhw_slots, now, _num(hass, self.raw_entity("storage"), 45) or 45, deadlines, pw)
         block_start = logic.cheapest_block(dhw_slots, now, p["vand_blok_timer"])
 
         left = int(p["min_tid_i_tilstand"] - age / 60)
         data = {
             "level": level, "rank": rank, "wanted": wanted, "state": state, "protection": prot,
             "reason": logic.reason(state, wanted, prot, pause_until=self.pause_until,
-                                   energyintegral=_num(hass, self.e("energyintegral", True), 0) or 0,
-                                   outside=outside, power=_num(hass, self.e("currentconsumedpower", True), 0) or 0,
+                                   energyintegral=_num(hass, self.raw_entity("energyintegral"), 0) or 0,
+                                   outside=outside, power=_num(hass, self.raw_entity("power"), 0) or 0,
                                    room=room, left_min=left, p=p),
             "target_day": t_dag, "target_night": t_nat, "target_water": t_vand,
             "plan": self._plan_outputs(steps, plan_off, now),
@@ -740,7 +905,6 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data.update(await self._away_outputs(now, state, home_at, away_info, dhw_slots, ebus_ok))
         data["away"].update(self._away_savings(now, home_at if self.away["active"] else None, raw_slots, outside_now))
 
-        x = self._raw()
         self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured(),
                     {"price": cur_raw_price, "off": self._off_now})
         data["backtest"] = self._backtest_outputs()
@@ -748,7 +912,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data["advice"] = self._advice_outputs(raw_slots)
         data.update(self._measure(x, raw_slots, _num(hass, self.price_entity), now))
         data["legionella_plan"] = self._legionella_plan(raw_slots, now)
+        if self.nibe:
+            data["nibe"] = self._nibe_outputs(x, now, t_dag, t_nat)
+        data["solar"] = self._solar(now)
         await self._small_automations(x, now, ebus_ok, data)
+        await self._mirror_out()
 
         if ebus_ok:
             await self._write_targets(t_dag, t_nat, t_vand)
@@ -770,6 +938,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
         for k, _n, spec, *_ in INTEGRATORS:
+            if self.nibe and k in NIBE_COUNTERS:
+                spec = f"raw:{NIBE_COUNTERS[k]}"
             self.integrators[k].update(ts, val(spec, {}))
         ints = {k: o.total for k, o in self.integrators.items()}
         for k, _n, _c, spec, *_ in PERIODS:
@@ -806,7 +976,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---- legionella ----------------------------------------------------------------
     def _legionella_plan(self, slots: list[logic.Slot], now: datetime) -> datetime | None:
         tom = self.hass.states.get(self.tomorrow_entity)
-        p, out = self.p, _num(self.hass, self.e("displayedoutsidetemp"))
+        p, out = self.p, _num(self.hass, self.raw_entity("outside"))
         lf = lambda _t: p["legionella_temp"]  # noqa: E731
         adj = lambda s: self._heat_slots(s, now, out, lf, p)  # noqa: E731
         return logic.legionella_plan(
@@ -832,22 +1002,22 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save()
             await self.async_request_refresh()
             for _ in range(36):
-                if _num(self.hass, self.e("hwctempdesired"), 0) == maal:
+                if self._hwc_target_set(maal):
                     break
                 await asyncio.sleep(5)
-            await self._publish("HwcSFMode", "load")
+            await self._hw_load()
             self.last_charged = dt_util.now()
             await asyncio.sleep(120)
             reached = False
             for _ in range(maxtid * 2):
-                if (_num(self.hass, self.e("hwcstoragetemp"), 0) or 0) >= maal - 0.5:
+                if (_num(self.hass, self.raw_entity("storage"), 0) or 0) >= maal - 0.5:
                     reached = True
                     break
                 await asyncio.sleep(30)
             if reached:
                 self.leg_last = dt_util.now()
             else:
-                await self._notify("Legionella ikke gennemført", f"Beholderen nåede kun {self.hass.states.get(self.e('hwcstoragetemp')).state} °C af "
+                await self._notify("Legionella ikke gennemført", f"Beholderen nåede kun {self.hass.states.get(self.raw_entity('storage')).state} °C af "
                                f"{maal:g} °C på {maxtid} min. Der prøves igen tidligst om 20 timer.", "vp_legionella")
         finally:
             self.lock_until = dt_util.now()
@@ -872,7 +1042,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.sw["ude"] and not a["active"]:
             if not ebus_ok:
                 return None                       # prøv igen, når eBUS svarer
-            cur = (self.hass.states.get(self.e("hwcopmode")) or _Dummy).state
+            cur = self._hwc_mode()
             a.update(AWAY_DEFAULT, active=True, hwc_prev=cur if cur in ("auto", "day") else "auto",
                      since=now.isoformat())
             await self._hwc_off()
@@ -893,13 +1063,20 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._hwc_off()
         return home_at
 
+    def _hwc_mode(self) -> str:
+        if self.nibe:
+            return "auto"
+        return (self.hass.states.get(self.e("hwcopmode")) or _Dummy).state
+
     async def _hwc_off(self) -> None:
-        await self._publish("HwcOpMode", "off")
+        if not self.nibe:     # NIBE: start-/stoptemperatur sættes lavt af _write_targets
+            await self._publish("HwcOpMode", "off")
         self.away["hwc_off"] = True
 
     async def _hwc_restore(self) -> None:
         if self.away["hwc_off"]:
-            await self._publish("HwcOpMode", self.away.get("hwc_prev") or "auto")
+            if not self.nibe:
+                await self._publish("HwcOpMode", self.away.get("hwc_prev") or "auto")
             self.away["hwc_off"] = False
 
     async def _away_end(self) -> None:
@@ -991,7 +1168,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                              + (f" Forventet ca. {exp:g} °C ved ankomst." if exp is not None else ""))
             await self._save()
         # brugsvandet
-        storage = _num(self.hass, self.e("hwcstoragetemp"), 45) or 45
+        storage = _num(self.hass, self.raw_entity("storage"), 45) or 45
         since = dt_util.parse_datetime(a.get("since") or "") or now
         leg = bool(self.sw["legionella"]) and (home_at - since) > timedelta(days=p["fravaer_legionella_dage"])
         attrs["fravaer_dage"] = round((home_at - since).total_seconds() / 86400, 1)
@@ -1055,7 +1232,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         pp, tp = self._plan_params(), self._tank_params()
         res = logic.away_savings(
             hours, away_temp=p["ude_min_rumtemp"], a=pp["a"], cap=pp["cap"], qmax=pp["qmax"],
-            tank_temp=_num(self.hass, self.e("hwcstoragetemp"), p["varmt_vand_basis"]) or p["varmt_vand_basis"],
+            tank_temp=_num(self.hass, self.raw_entity("storage"), p["varmt_vand_basis"]) or p["varmt_vand_basis"],
             tank_target=p["varmt_vand_basis"], tank_loss_kh=tp["vand_afkoling"], tank_kwh_k=tp["vand_kwh_pr_k"],
             arrival_drop=p["fravaer_ankomst_under"])
         out: dict[str, Any] = {}
@@ -1079,15 +1256,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save()
             await self.async_request_refresh()
             for _ in range(36):
-                if _num(self.hass, self.e("hwctempdesired"), 0) == target:
+                if self._hwc_target_set(target):
                     break
                 await asyncio.sleep(5)
-            await self._publish("HwcSFMode", "load")
+            await self._hw_load()
             self.last_charged = dt_util.now()
             await asyncio.sleep(120)
             reached = False
             for _ in range(maxtid * 2):
-                if (_num(self.hass, self.e("hwcstoragetemp"), 0) or 0) >= target - 0.5:
+                if (_num(self.hass, self.raw_entity("storage"), 0) or 0) >= target - 0.5:
                     reached = True
                     break
                 if not self.away["active"]:
@@ -1103,7 +1280,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                  f"til hjemkomst {self._fmt(home)}.")
             else:
                 await self._push("Varmepumpe: varmt vand ikke nået",
-                                 f"Beholderen nåede kun {_num(self.hass, self.e('hwcstoragetemp'))} °C af {target:g} °C "
+                                 f"Beholderen nåede kun {_num(self.hass, self.raw_entity('storage'))} °C af {target:g} °C "
                                  f"på {maxtid} min. Varmtvandet er tændt igen til hjemkomst {self._fmt(home)}.")
         finally:
             self.lock_until = dt_util.now()
@@ -1136,7 +1313,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not was or self._charging:
             return
         basis = float(self.p["varmt_vand_basis"])
-        if (_num(self.hass, self.e("hwcstoragetemp"), 0) or 0) < basis - 2:
+        if (_num(self.hass, self.raw_entity("storage"), 0) or 0) < basis - 2:
             self._charging = True
             await self._start_charge(basis, dt_util.now() + timedelta(hours=2))
 
@@ -1239,6 +1416,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if d else None
 
         got = legacy.collect(get, parse)
+        if self.nibe:
+            legacy.adapt_nibe(got, get, self.p)
         self.p.update(got["p"])
         self.sw.update(got["sw"])
         self.times.update(got["times"])
@@ -1313,13 +1492,13 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Første start: basis = det VRC700 står på nu, så styringen tager over uden spring."""
         lims = {k: (lo, hi, st) for k, _n, lo, hi, st, _u, _d in NUMBERS}
         for key, ent in list(self._seed.items()):
-            v = _num(self.hass, self.e(ent))
+            v = _num(self.hass, ent)
             if v is None:
                 continue
             lo, hi, st = lims[key]
             self.p[key] = float(min(max(round(v / st) * st, lo), hi))
             del self._seed[key]
-            _LOGGER.info("Basis %s sat fra VRC700: %s", key, self.p[key])
+            _LOGGER.info("Basis %s sat fra anlægget: %s", key, self.p[key])
 
     def _ramp(self, now: datetime) -> float:
         days = (now - self.ctrl_since).total_seconds() / 86400 if self.ctrl_since else 0.0
@@ -1344,7 +1523,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             water = int(logic.soften(water, p["varmt_vand_basis"], ramp, 1))
         out = []
         for key, ent, t in (("day", "z1daytemp", day), ("night", "z1nighttemp", night)):
-            prev, at = self._slew.get(key, (_num(self.hass, self.e(ent)), None))
+            cur = self._nibe_room_now() if self.nibe else _num(self.hass, self.e(ent))
+            prev, at = self._slew.get(key, (cur, None))
             new = logic.limit_step(t, prev, at, now, 0.5, timedelta(minutes=30))
             if new != prev:
                 at = now
@@ -1352,8 +1532,106 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             out.append(new)
         return out[0], out[1], water
 
+    def _nibe_room_now(self) -> float | None:
+        """Det rummål (°C), NIBEs nuværende varmeforskydning svarer til."""
+        off = _num(self.hass, self.ids["offset"])
+        if off is None:
+            return None
+        p = self.p
+        return nibe.from_offset(off, p["rum_dag_basis"], p["basis_forskydning"], p["k_pr_trin"])
+
+    def _hwc_target_set(self, target: float) -> bool:
+        """Har anlægget fået det nye varmtvandsmål?"""
+        if self.nibe:
+            stop, _start = nibe.water_setpoints(target, self.p["vand_hysterese"])
+            return _num(self.hass, self.ids["stop_normal"], 0) == float(stop)
+        return _num(self.hass, self.e("hwctempdesired"), 0) == float(target)
+
+    async def _hw_load(self) -> None:
+        """Start en opladning af varmtvandsbeholderen nu."""
+        if not self.nibe:
+            await self._publish("HwcSFMode", "load")
+            return
+        # NIBE: starttemperaturen lægges lige under stop, til målet er nået (højst 3 t)
+        self._force_until = dt_util.now() + timedelta(hours=3)
+        self.hass.async_create_task(self.async_request_refresh())
+
+    async def _nibe_set(self, domain: str, entity_id: str, value) -> bool:
+        try:
+            if domain == "number":
+                await self.hass.services.async_call("number", "set_value", {"entity_id": entity_id, "value": value},
+                                                    blocking=True)
+            else:
+                await self.hass.services.async_call("select", "select_option",
+                                                    {"entity_id": entity_id, "option": value}, blocking=True)
+            self._last_written[entity_id] = value if isinstance(value, (int, float)) else 0.0
+            return True
+        except Exception as err:  # noqa: BLE001 – myUplink kan afvise kald (fx kvote); prøves igen næste minut
+            _LOGGER.warning("NIBE: kunne ikke sætte %s til %s: %s", entity_id, value, err)
+            return False
+
+    async def _write_targets_nibe(self, day: float, night: float, water: float) -> None:
+        """NIBE: varmeforskydning (rum) og stop-/starttemperatur Normal (varmt vand). Skriver kun ved ændring.
+
+        Skyggedrift: når smart prisstyring er slukket, skrives intet (kun basisværdierne én gang ved
+        slukning), og NIBEs egne værdier spejles til basis, så ændringer i myUplink-appen bevares."""
+        hass, p, ids, now = self.hass, self.p, self.ids, dt_util.now()
+        cur_off = _num(hass, ids["offset"])
+        cur_stop, cur_start = _num(hass, ids["stop_normal"]), _num(hass, ids["start_normal"])
+        if self._state == "fra":
+            if self._nibe_active:            # lige slukket: tilbage til basis
+                self._nibe_active = False
+                await self._save()
+                await self._nibe_write(int(p["basis_forskydning"]),
+                                       *nibe.water_setpoints(p["varmt_vand_basis"], p["vand_hysterese"]), None)
+            elif (dt_util.utcnow() - self._state_since).total_seconds() > 180:
+                if cur_off is not None and nibe.OFFSET_MIN <= cur_off <= nibe.OFFSET_MAX:
+                    p["basis_forskydning"] = float(round(cur_off))
+                if cur_stop is not None and 35 <= cur_stop <= 60:
+                    p["varmt_vand_basis"] = float(round(cur_stop))
+                if cur_stop is not None and cur_start is not None and 3 <= cur_stop - cur_start <= 15:
+                    p["vand_hysterese"] = float(round(cur_stop - cur_start))
+            return
+        if self._seed:
+            return
+        if not self._nibe_active:
+            self._nibe_active = True
+            await self._save()
+        t = day if self._is_day(now) else night
+        if self.veto_until and self.veto_until > now and self._state in logic.LEVELS:
+            t = p["veto_temp"]
+        off = nibe.to_offset(t, p["rum_dag_basis"], p["basis_forskydning"], p["k_pr_trin"])
+        locked = (self.lock_until is not None and self.lock_until > now) or (
+            self._force_until is not None and self._force_until > now)
+        if self.away["active"] and self.away["hwc_off"] and not self._charging:
+            stop, start = nibe.HWC_OFF
+        else:
+            stop, start = nibe.water_setpoints(water, 1 if locked else p["vand_hysterese"])
+        storage = _num(hass, ids["storage"])
+        if self._force_until and (self._force_until <= now or (storage is not None and storage >= stop - 0.5)):
+            self._force_until = None
+        await self._nibe_write(off, stop, start, "Normal")
+
+    async def _nibe_write(self, off: int | None, stop: int, start: int, demand: str | None) -> None:
+        hass, ids = self.hass, self.ids
+        if off is not None and _num(hass, ids["offset"], -99) != float(off):
+            await self._nibe_set("number", ids["offset"], off)
+        cur_stop = _num(hass, ids["stop_normal"], -99)
+        order = (("stop_normal", stop), ("start_normal", start))
+        if stop < cur_stop:                  # sænkning: start først, så start altid er under stop
+            order = order[::-1]
+        for key, val in order:
+            if _num(hass, ids[key], -99) != float(val):
+                await self._nibe_set("number", ids[key], val)
+        if demand and (st := hass.states.get(ids["demand"])) and st.state != demand \
+                and demand in (st.attributes.get("options") or []):
+            await self._nibe_set("select", ids["demand"], demand)
+
     async def _write_targets(self, day: float, night: float, water: float) -> None:
         """Skriv kun ved ændring, og kun når smart prisstyring er tændt (ellers røres VRC700 ikke)."""
+        if self.nibe:
+            await self._write_targets_nibe(day, night, water)
+            return
         if self._state == "fra":  # styring slukket: VRC700 røres ikke
             return
         if self._seed:            # basis endnu ikke hentet fra VRC700: skriv intet
@@ -1377,7 +1655,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if block_start and block_start <= now < block_start + timedelta(minutes=15) and (
                     self.last_charged is None
                     or now - self.last_charged > timedelta(hours=self.p["vand_min_interval"])):
-                await self._publish("HwcSFMode", "load")
+                await self._hw_load()
                 self.last_charged = now
                 await self._save()
 
@@ -1387,10 +1665,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save()
             await self.async_request_refresh()
             for _ in range(36):  # vent op til 3 min på at VRC700 har fået det nye mål
-                if _num(self.hass, self.e("hwctempdesired"), 0) == float(target):
+                if self._hwc_target_set(target):
                     break
                 await asyncio.sleep(5)
-            await self._publish("HwcSFMode", "load")
+            await self._hw_load()
             self.last_charged = dt_util.now()
             await self._save()
             _LOGGER.info("Varmt vand: planlagt opladning til %s °C startet", target)
@@ -1417,6 +1695,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.hass.services.async_call("logbook", "log", data)
 
     async def async_parameter_load(self) -> None:
+        if self.nibe:          # kun Vaillant/VRC700
+            return
         name = self.sel["parameter"].split("(")[1].rstrip(")")
         await mqtt.async_publish(self.hass, f"{self.mqtt_prefix}/{self.circuit}/{name}/get", "")
         await asyncio.sleep(3)
@@ -1428,6 +1708,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(self.data or {})
 
     async def async_parameter_write(self) -> None:
+        if self.nibe:          # kun Vaillant/VRC700
+            return
         name = self.sel["parameter"].split("(")[1].rstrip(")")
         v = float(self.p["parameter_vaerdi"])
         lim = PARAM_LIMITS.get(name)
@@ -1448,6 +1730,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass.states.get(f"sensor.{self.ep}_{self.circuit}_{prog.lower()}_{day.lower()}_{which}{sfx}").state or ""
 
     async def async_tp_load(self) -> None:
+        if self.nibe:          # kun Vaillant/VRC700
+            return
         prog, day = self._prog(), schedule.DA_TO_EN[self.sel["tp_dag"]]
         await mqtt.async_publish(self.hass, f"{self.mqtt_prefix}/{self.circuit}/{prog}_{day}/get", "")
         await asyncio.sleep(3)
@@ -1461,6 +1745,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(self.data or {})
 
     async def async_tp_save(self) -> None:
+        if self.nibe:          # kun Vaillant/VRC700
+            return
         prog, day = self._prog(), schedule.DA_TO_EN[self.sel["tp_dag"]]
         periods = []
         for i in (1, 2, 3):
@@ -1482,6 +1768,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_tp_load()
 
     async def async_week_load(self) -> None:
+        if self.nibe:          # kun Vaillant/VRC700
+            return
         prog = self._prog()
         for d in schedule.DAYS_EN:
             await mqtt.async_publish(self.hass, f"{self.mqtt_prefix}/{self.circuit}/{prog}_{d}/get", "")
@@ -1494,6 +1782,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(self.data or {})
 
     async def async_week_save(self) -> None:
+        if self.nibe:          # kun Vaillant/VRC700
+            return
         prog, res, bad = self._prog(), {}, []
         for key, en, da in zip(schedule.DAY_KEYS, schedule.DAYS_EN, schedule.DAYS_DA):
             per = schedule.parse_week_text(self.texts[f"uge_{key}"])
@@ -1519,6 +1809,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(self.data or {})
 
     async def async_reload_schedules(self) -> None:
+        if self.nibe:          # kun Vaillant/VRC700
+            return
         await self.async_poll([f"{{c}}/{p}_{d}" for p in ("Z1Timer", "HwcTimer", "CcTimer", "NoiseReductionTimer", "TariffTimer")
                                for d in schedule.DAYS_EN])
 
@@ -1551,6 +1843,13 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_refresh()
 
     async def async_quick_veto(self, temp: float | None = None) -> None:
+        if self.nibe:          # NIBE: rummålet sættes til veto-temperaturen i 'VP veto timer' timer
+            if temp is not None:
+                self.p["veto_temp"] = float(temp)
+            self.veto_until = dt_util.now() + timedelta(hours=self.p["veto_timer"])
+            await self._save()
+            await self.async_refresh()
+            return
         await self._publish("Z1QuickVetoTemp", f"{(temp if temp is not None else self.p['veto_temp']):g}", get=False)
         await asyncio.sleep(2)
         await self._publish("Z1SFMode", "veto", get=False)
@@ -1559,6 +1858,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await mqtt.async_publish(self.hass, f"{self.mqtt_prefix}/{self.circuit}/{prm}/get", "")
 
     async def async_stop_special(self) -> None:
+        if self.nibe:
+            self.veto_until = self._force_until = None
+            self.lock_until = dt_util.now() if self.lock_until and self.lock_until > dt_util.now() else self.lock_until
+            x = self._raw()
+            if nibe.boost_active(x.get("boost"), x.get("boost_options")):
+                await self._nibe_set("select", self.ids["boost"], x["boost_options"][0])
+            await self._save()
+            await self.async_refresh()
+            return
         for prm in ("Z1SFMode", "HwcSFMode"):
             await mqtt.async_publish(self.hass, f"{self.mqtt_prefix}/{self.circuit}/{prm}/set", "auto")
             await asyncio.sleep(2)
@@ -1569,6 +1877,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Oplad nu: sæt varmt vand til 'day' til SP1 nås (maks 90 min), sæt derefter tilbage."""
         if self._charging:
             return
+        if self.nibe:          # NIBE: tvungen opladning til målet (start lige under stop)
+            await self._hw_load()
+            self.last_charged = dt_util.now()
+            await self._save()
+            return
         self._charging = True
         try:
             cur = (self.hass.states.get(self.e("hwcopmode")) or _Dummy).state
@@ -1578,7 +1891,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save()
             await asyncio.sleep(120)
             for _ in range(88):
-                if (_num(self.hass, self.e("hwcstoragetemp"), 0) or 0) >= (
+                if (_num(self.hass, self.raw_entity("storage"), 0) or 0) >= (
                         _num(self.hass, self.e("hwctempdesired"), 50) or 50) - 0.5:
                     break
                 await asyncio.sleep(60)

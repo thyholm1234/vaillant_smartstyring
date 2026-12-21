@@ -4,12 +4,15 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN, LOCAL_SELECTS, VRC_SELECTS
+from .const import DOMAIN, EBUSD_ONLY_SELECTS, LOCAL_SELECTS, VRC_SELECTS
 from .entity import VaillantEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     c = hass.data[DOMAIN][entry.entry_id]
+    if c.nibe:      # ingen VRC700-parametre/tidsprogrammer på NIBE
+        async_add_entities([VLocalSelect(c, *v) for v in LOCAL_SELECTS if v[0] not in EBUSD_ONLY_SELECTS])
+        return
     async_add_entities([VVrcSelect(c, *v) for v in VRC_SELECTS] + [VLocalSelect(c, *v) for v in LOCAL_SELECTS])
 
 

@@ -3,13 +3,13 @@ from __future__ import annotations
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN, NUMBERS
+from .const import DOMAIN, NIBE_ONLY_NUMBERS, NUMBERS
 from .entity import VaillantEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     c = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(VNumber(c, *n) for n in NUMBERS)
+    async_add_entities(VNumber(c, *n) for n in NUMBERS if c.nibe or n[0] not in NIBE_ONLY_NUMBERS)
 
 
 class VNumber(VaillantEntity, NumberEntity, RestoreEntity):

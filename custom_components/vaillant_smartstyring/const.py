@@ -16,6 +16,12 @@ CONF_RAD_POWER = "radiator_power"
 CONF_INSTALL = "install_date"
 CONF_POLL = "poll_ebusd"
 CONF_ROOM_SENSOR = "room_sensor"
+CONF_BACKEND = "backend"                  # "ebusd" (Vaillant VRC700) | "nibe" (NIBE via myUplink)
+CONF_NIBE_DEVICE = "nibe_device_prefix"   # fx udenfor_vvm_310_3x400v (sensor/number/select …)
+CONF_NIBE_ENERGY = "nibe_energy_prefix"   # fx vvm_310_3x400v (el- og energimålere)
+CONF_SOLAR_COLLECTOR = "solar_collector"  # solfanger-temperatur (valgfri)
+CONF_SOLAR_TANK = "solar_tank"            # solartank bund (valgfri)
+BACKENDS = ["ebusd", "nibe"]
 
 DEFAULTS = {
     CONF_MQTT_PREFIX: "ebusd",
@@ -30,7 +36,13 @@ DEFAULTS = {
     CONF_INSTALL: "",
     CONF_POLL: True,
     CONF_ROOM_SENSOR: "",
+    CONF_BACKEND: "ebusd",
+    CONF_NIBE_DEVICE: "",
+    CONF_NIBE_ENERGY: "",
+    CONF_SOLAR_COLLECTOR: "",
+    CONF_SOLAR_TANK: "",
 }
+NIBE_DEFAULTS = {CONF_NIBE_DEVICE: "udenfor_vvm_310_3x400v", CONF_NIBE_ENERGY: "vvm_310_3x400v"}
 
 # key, navn, min, max, step, enhed, standard  (nøgle = tidligere input_number.vp_<key>)
 NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
@@ -105,6 +117,11 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("virkningsgrad_naturgas", "VP virkningsgrad naturgas", 0.5, 1.1, 0.01, None, 0.95),
     ("virkningsgrad_fyringsolie", "VP virkningsgrad fyringsolie", 0.5, 1.1, 0.01, None, 0.9),
     ("virkningsgrad_traepiller", "VP virkningsgrad traepiller", 0.5, 1.1, 0.01, None, 0.85),
+    # NIBE: rummål i °C omregnes til varmeforskydning (trin)
+    ("k_pr_trin", "VP K pr. trin", 0.1, 3, 0.05, "K", 0.4),
+    ("basis_forskydning", "VP basisforskydning", -10, 10, 1, "trin", 0),
+    ("vand_hysterese", "VP vand hysterese", 3, 15, 1, "K", 7),
+    ("veto_timer", "VP veto timer", 1, 24, 1, "h", 3),
     # parameter-editor
     ("parameter_vaerdi", "VP parameter værdi", -50, 100, 0.05, None, 0),
 ]
@@ -120,6 +137,7 @@ SWITCHES: list[tuple[str, str, bool]] = [
     ("ude", "VP fravær", False),
     ("brug_vrc_rumfoeler", "VP brug VRC700-rumføler", False),
     ("legionella", "VP legionella", False),
+    ("natsaenkning", "VP natsænkning", False),
     ("stop_radiatorpumpe_under_varmt_vand", "VP stop radiatorpumpe under varmt vand", False),
     ("tp_aktiv_1", "VP tp aktiv 1", False),
     ("tp_aktiv_2", "VP tp aktiv 2", False),
@@ -194,6 +212,12 @@ RAW: dict[str, tuple[str, str]] = {
     "z1day": ("c", "z1daytemp"), "z1night": ("c", "z1nighttemp"), "curve": ("c", "hc1heatcurve"),
 }
 STR_RAW = {"status", "pumpstate"}
+
+# Indstillinger der kun giver mening for ét anlæg (entiteterne oprettes kun dér)
+NIBE_ONLY_NUMBERS = {"k_pr_trin", "basis_forskydning", "vand_hysterese", "veto_timer"}
+NIBE_ONLY_SWITCHES = {"natsaenkning"}
+EBUSD_ONLY_SWITCHES = {"brug_vrc_rumfoeler", "tp_aktiv_1", "tp_aktiv_2", "tp_aktiv_3"}
+EBUSD_ONLY_SELECTS = {"parameter", "tp_program", "tp_dag", "tp_gem_til"}
 
 # Integratorer (effekt → energi): key, navn, kilde i basic/raw, device_class, enhed
 INTEGRATORS = [
