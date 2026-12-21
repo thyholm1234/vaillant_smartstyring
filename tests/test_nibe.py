@@ -297,3 +297,44 @@ async def test_nibe_counters_follow_hour_meters(hass, nibe_setup):
     hass.states.async_set(f"sensor.{E}_el_energy_used_for_heating_current_hour", "0.05")   # ny time
     await coord.async_refresh()
     assert round(coord.integrators["elforbrug_malt"].total - t0, 3) == 0.25
+
+
+async def test_away_toggle_with_control_off_restores_nibe(hass, nibe_setup):
+    """Fravær slået til og fra med styringen slukket: NIBE tilbage til basis og eget varmtvandsniveau,
+    også selvom et skrivekald fejler første gang; basis overtager ikke den midlertidige værdi."""
+    _e, coord, calls = nibe_setup
+    await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
+    await hass.async_block_till_done()
+    hass.states.async_set(f"select.{D}_hot_water_demand", "Economy", {"options": ["Economy", "Normal", "Lux"]})
+    hass.states.async_set(f"number.{D}_offset", "1")
+    hass.states.async_set(f"number.{D}_stop_temp_normal", "50")
+    hass.states.async_set(f"number.{D}_start_temp_normal", "43")
+    coord._nibe_active, coord._sent = False, {}
+    await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+    await hass.async_block_till_done()
+    assert float(hass.states.get(f"number.{D}_offset").state) == -10
+    assert hass.states.get(f"select.{D}_hot_water_demand").state == "Normal"
+    assert coord._nibe_prev_demand == "Economy"
+    # slukket igen, men første skrivning fejler
+    orig = coord._nibe_set
+    fails = {"n": 1}
+
+    async def flaky(domain, entity_id, value):
+        if fails["n"]:
+            fails["n"] -= 1
+            return False
+        return await orig(domain, entity_id, value)
+    coord._nibe_set = flaky
+    await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_ude"}, blocking=True)
+    await hass.async_block_till_done()
+    assert coord._nibe_active                                         # ikke færdig: prøves igen
+    coord._state_since = dt_util.utcnow() - timedelta(minutes=10)    # spejling ville ellers slå til
+    assert coord.p["basis_forskydning"] == 1.0
+    for _ in range(3):
+        coord._sent = {}
+        await coord.async_refresh()
+    assert hass.states.get(f"number.{D}_offset").state == "1.0"
+    assert hass.states.get(f"select.{D}_hot_water_demand").state == "Economy"
+    assert hass.states.get(f"number.{D}_stop_temp_normal").state in ("50", "50.0")
+    assert not coord._nibe_active
+    assert coord.p["basis_forskydning"] == 1.0

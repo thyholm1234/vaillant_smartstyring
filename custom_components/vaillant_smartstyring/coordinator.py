@@ -137,7 +137,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # NIBE: tvungen opladning, quick veto, skyggedrift/spejling og solvarme
         self.veto_until: datetime | None = None
         self._force_until: datetime | None = None
-        self._nibe_active = False
+        self._nibe_active = False          # integrationen har skrevet til NIBE (basis skal skrives tilbage ved 'fra')
+        self._nibe_prev_demand: str | None = None   # NIBEs eget varmtvandsniveau før styringen tog over
+        self._sent: dict[str, tuple[Any, float]] = {}
         self._sol_on = False
         self.sol_hours = metrics.Integrator()
         self.sol_day = metrics.PeriodMeter("daily")
@@ -206,6 +208,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if nb.get("veto_until"):
             self.veto_until = dt_util.parse_datetime(nb["veto_until"])
         self._nibe_active = bool(nb.get("active"))
+        self._nibe_prev_demand = nb.get("prev_demand")
         self._sol_on = bool(nb.get("sol_on"))
         self.sol_hours.load(nb.get("sol_hours") or {})
         self.sol_day.load(nb.get("sol_day") or {})
@@ -299,6 +302,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "pump_card": {str(k): v for k, v in self.pump_card.items()},
             "datetimes": {k: iso(v) for k, v in self.datetimes.items()}, "away": self.away,
             "nibe": {"veto_until": iso(self.veto_until), "active": self._nibe_active, "sol_on": self._sol_on,
+                     "prev_demand": self._nibe_prev_demand,
                      "sol_hours": self.sol_hours.dump(), "sol_day": self.sol_day.dump(), "sol_max": self.sol_max.dump()},
             "seeded": not self._seed, "ctrl_since": iso(self.ctrl_since),
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
@@ -1585,12 +1589,17 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cur_off = _num(hass, ids["offset"])
         cur_stop, cur_start = _num(hass, ids["stop_normal"]), _num(hass, ids["start_normal"])
         if self._state == "fra":
-            if self._nibe_active:            # lige slukket: tilbage til basis
-                self._nibe_active = False
-                await self._save()
-                await self._nibe_write(int(p["basis_forskydning"]),
-                                       *nibe.water_setpoints(p["varmt_vand_basis"], p["vand_hysterese"]), None)
-            elif (dt_util.utcnow() - self._state_since).total_seconds() > 180:
+            if self._nibe_active:            # slukket: tilbage til basis (og NIBEs eget niveau), til det er sket
+                stop, start = nibe.water_setpoints(p["varmt_vand_basis"], p["vand_hysterese"])
+                off = int(p["basis_forskydning"])
+                ok = await self._nibe_write(off, stop, start, self._nibe_prev_demand)
+                dem = hass.states.get(ids["demand"])
+                if ok and cur_off == off and cur_stop == stop and cur_start == start and (
+                        not self._nibe_prev_demand or (dem and dem.state == self._nibe_prev_demand)):
+                    self._nibe_active = False
+                    await self._save()
+                return                       # ingen spejling, før NIBE står på basis igen
+            if (dt_util.utcnow() - self._state_since).total_seconds() > 180:
                 if cur_off is not None and nibe.OFFSET_MIN <= cur_off <= nibe.OFFSET_MAX:
                     p["basis_forskydning"] = float(round(cur_off))
                 if cur_stop is not None and 35 <= cur_stop <= 60:
@@ -1601,6 +1610,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._seed:
             return
         if not self._nibe_active:
+            dem = hass.states.get(ids["demand"])
+            self._nibe_prev_demand = dem.state if (dem and dem.state not in ("unknown", "unavailable")) else None
             self._nibe_active = True
             await self._save()
         t = day if self._is_day(now) else night
@@ -1618,20 +1629,33 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._force_until = None
         await self._nibe_write(off, stop, start, "Normal")
 
-    async def _nibe_write(self, off: int | None, stop: int, start: int, demand: str | None) -> None:
-        hass, ids = self.hass, self.ids
+    async def _nibe_send(self, domain: str, entity_id: str, value) -> bool:
+        """Send kun, hvis værdien ikke allerede er sendt inden for 3 min (myUplink er lang tid om at vise den)."""
+        prev = self._sent.get(entity_id)
+        now = dt_util.utcnow().timestamp()
+        if prev and prev[0] == value and now - prev[1] < 180:
+            return True
+        ok = await self._nibe_set(domain, entity_id, value)
+        if ok:
+            self._sent[entity_id] = (value, now)
+        return ok
+
+    async def _nibe_write(self, off: int | None, stop: int, start: int, demand: str | None) -> bool:
+        """Skriv de værdier der afviger. Returnerer False, hvis et kald fejlede (prøves igen næste gang)."""
+        hass, ids, ok = self.hass, self.ids, True
         if off is not None and _num(hass, ids["offset"], -99) != float(off):
-            await self._nibe_set("number", ids["offset"], off)
+            ok &= await self._nibe_send("number", ids["offset"], off)
         cur_stop = _num(hass, ids["stop_normal"], -99)
         order = (("stop_normal", stop), ("start_normal", start))
         if stop < cur_stop:                  # sænkning: start først, så start altid er under stop
             order = order[::-1]
         for key, val in order:
             if _num(hass, ids[key], -99) != float(val):
-                await self._nibe_set("number", ids[key], val)
+                ok &= await self._nibe_send("number", ids[key], val)
         if demand and (st := hass.states.get(ids["demand"])) and st.state != demand \
                 and demand in (st.attributes.get("options") or []):
-            await self._nibe_set("select", ids["demand"], demand)
+            ok &= await self._nibe_send("select", ids["demand"], demand)
+        return ok
 
     async def _write_targets(self, day: float, night: float, water: float) -> None:
         """Skriv kun ved ændring, og kun når smart prisstyring er tændt (ellers røres VRC700 ikke)."""
