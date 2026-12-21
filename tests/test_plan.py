@@ -95,6 +95,24 @@ class AwayPlanTests(unittest.TestCase):
         self.assertLess(s[-1].x_end, -2.5)
         self.assertLess(max(x.q for x in s[12:]), 3.0)                # kun det der holder 15 °C
 
+    def test_reheat_window_no_night_storage(self):
+        """Med genopvarmningsvindue: ingen varme over fraværstemperaturen før vinduet, selv med billig nat."""
+        pr = [2.4] * 14 + [1.7] * 6 + [2.5] * 10 + [2.8] * 6        # billig nat, dyr dag, hjem kl. 30
+        hs = hours(pr, need=4.2)
+        home = NOW + timedelta(hours=30)
+        free = self.L.away_bounds([h.start for h in hs], [18.0] * len(hs), home, 15.0, -1.5, 3.0, 0.4)
+        win = self.L.away_bounds([h.start for h in hs], [18.0] * len(hs), home, 15.0, -1.5, 3.0, 0.4,
+                                 reheat_window=timedelta(hours=12))
+        s = P.plan(hs, -0.5, bounds=win, **{**KW, "lo": -1.5})
+        early = [x for x in s if x.start + timedelta(hours=1) <= home - timedelta(hours=13)]
+        self.assertTrue(early)
+        for x in early:                                            # køler af og holder 15 °C, ingen lagring
+            self.assertLessEqual(x.x_end, max(x.x_start, -3.0) + 1e-6)
+        arr = [x for x in s if x.start + timedelta(hours=1) > home - timedelta(hours=1)][0]
+        self.assertGreaterEqual(arr.x_end, -0.55)
+        f = P.plan(hs, -0.5, bounds=free, **{**KW, "lo": -1.5})
+        self.assertLess(cost(s) - cost(f), 1.0)                    # koster højst få øre/kroner mere
+
     def test_no_bounds_unchanged(self):
         a = P.plan(hours([1.0, 2.0, 0.5] * 8), 0.0, **KW)
         b = P.plan(hours([1.0, 2.0, 0.5] * 8), 0.0, bounds=None, **KW)

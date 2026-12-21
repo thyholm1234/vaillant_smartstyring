@@ -173,6 +173,9 @@ class AwayTests(unittest.TestCase):
         self.assertEqual(b[9], (-0.5, 3.0, 0.4))            # 09–10: varm fra kl. 10 − 1 t
         self.assertEqual(b[11], (-0.5, 3.0, 0.4))           # første 2 t efter hjemkomst
         self.assertEqual(b[12], (-1.5, 3.0, 0.4))           # derefter normalt bånd
+        bw = L.away_bounds(starts, [18.0] * 14, home, 15.0, -1.5, 3.0, 0.4, reheat_window=timedelta(hours=4))
+        self.assertEqual(bw[4], (-3.0, -3.0, 0.0))          # 04–05 slutter ≤ 10 − 1 − 4: hold 15 °C
+        self.assertEqual(bw[5], (-3.0, 0.0, 0.0))           # 05–06: i genopvarmningsvinduet
         b2 = L.away_bounds(starts[:1], [16.5], home, 17.0, -1.5, 3.0, 0.4)
         self.assertEqual(b2[0][0], 0.0)                     # fraværstemp over basis: ingen sænkning
 

@@ -487,19 +487,25 @@ ARRIVAL_LO = -0.5                   # højst 0,5 K under basis ved hjemkomst
 
 
 def away_bounds(starts: list[datetime], bases: list[float], home_at: datetime, away_temp: float,
-                lo: float, hi: float, comfort: float) -> list[tuple[float, float, float]]:
+                lo: float, hi: float, comfort: float,
+                reheat_window: timedelta | None = None) -> list[tuple[float, float, float]]:
     """(lo, hi, komfortvægt) pr. plantime under fravær. ``bases`` er timens basis (dag/nat).
 
     Før hjemkomst må rummet falde til fraværstemperaturen uden komfortstraf og ikke varmes over
     basis (huset er tomt); planen vælger selv, hvornår og i hvilke billige timer der genopvarmes.
     Timer der slutter efter ``home_at`` − 1 t skal være højst 0,5 K under basis; derefter gælder
     det normale bånd.
+    ``reheat_window``: før dette vindue op til ankomst må der ikke varmes over fraværstemperaturen
+    (ingen lagring af billig varme i det tomme hus; gevinsten er få øre og under modellens usikkerhed).
     """
     out = []
     for t, base in zip(starts, bases):
         end = t + timedelta(hours=1)
-        if end <= home_at - ARRIVAL_LEAD:
-            out.append((min(away_temp - base, 0.0), min(hi, 0.0), 0.0))   # tomt hus: aldrig over basis
+        floor = min(away_temp - base, 0.0)
+        if reheat_window is not None and end <= home_at - ARRIVAL_LEAD - reheat_window:
+            out.append((floor, floor, 0.0))                      # hold fraværstemperaturen
+        elif end <= home_at - ARRIVAL_LEAD:
+            out.append((floor, min(hi, 0.0), 0.0))               # tomt hus: aldrig over basis
         elif t < home_at + ARRIVAL_HOLD:
             out.append((max(lo, ARRIVAL_LO), hi, comfort))
         else:

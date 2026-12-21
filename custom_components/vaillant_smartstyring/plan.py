@@ -122,7 +122,8 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
         xn = x + (q - h.need - a * x) / cap
         pen = 0.0
         if xn > hk:
-            pen = (xn - hk) * VIOLATION_PENALTY
+            # med timegrænser (fravær): kun den del varmen skyldes tæller; frit afkølende hus over loftet straffes ikke
+            pen = (min(xn - hk, q / cap) if bounds else (xn - hk)) * VIOLATION_PENALTY
         elif xn < lk:
             pen = (lk - xn) * VIOLATION_PENALTY
         xn = min(max(xn, lo), hi)

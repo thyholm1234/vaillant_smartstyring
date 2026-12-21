@@ -450,8 +450,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         pp = self._plan_params()
         bounds = None
         if away is not None:      # fravær: lav bund og ingen komfortstraf indtil hjemkomst (1-knude-planen)
+            win = timedelta(hours=max(6.0, 2 * logic.reheat_hours(
+                p["rum_dag_basis"] - away[1], pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
+                min((logic.temp_at(temps, h.start) for h in hours), default=outside))))
             bounds = logic.away_bounds([h.start for h in hours], [p["rum_dag_basis"]] * len(hours),
-                                       away[0], away[1], pp["lo"], pp["hi"], pp["comfort"])
+                                       away[0], away[1], pp["lo"], pp["hi"], pp["comfort"], reheat_window=win)
         x0 = (room - tin(now)) if room is not None else self._plan_x0
         rc = self.rc if (self.rc and self.rc.get("two") and room is not None and bounds is None) else None
         xm0 = x0
