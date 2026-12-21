@@ -42,7 +42,7 @@ Slå `VP fravær` (switch.vp_ude) til, når I tager af sted, og sæt `VP hjemkom
 - Fraværet **slutter af sig selv** ved hjemkomsttidspunktet, og tidspunktet ryddes. Sættes en ny dato, forlænges fraværet (og brugsvandet slukkes igen, hvis det var tændt til den gamle).
 - `VP jeg er hjemme` (knap) eller tjenesten `vaillant_smartstyring.home_now` afslutter fraværet med det samme og varmer brugsvand nu, hvis beholderen er under basis.
 - **Beskeder** ved start på genopvarmningen og når vandet er klar sendes til notify-tjenesten i `VP besked-tjeneste` (fx `notify.mobile_app_telefon`); tom = Home Assistant-notifikation.
-- **Dashboard:** en Bubble Card-popup (`#fravaer`) i Oversigt åbner af sig selv, når fravær slås til uden hjemkomst, så tidspunktet kan sættes; fravær-chippen i toppen åbner den også. Med `heatpump-hydraulic-card` kan kortet få en badge, der åbner popuppen: `badges: [{entity: switch.vp_ude, label: '✈ Fravær', tap_action: {action: navigate, navigation_path: '#fravaer'}}]`.
+- **Dashboard:** al betjening af fravær ligger i en Bubble Card-popup (`#fravaer`) i Oversigt: til/fra, hjemkomst, fraværstemperatur, 'Jeg er hjemme' og status. Popuppen åbnes kun ved klik (fravær-chippen i toppen). I `heatpump-hydraulic-card` er det et statistikfelt, der kun åbner popuppen og ikke slår noget til eller fra: `stats: [{entity: sensor.vp_fravaer_status, name: Fravær, tap_action: {action: navigate, navigation_path: '#fravaer'}}]`.
 - `VP fravær status` viser fasen og har attributter med hjemkomst, genopvarmningsstart, forventet temperatur ved ankomst og varmtvandsplanen.
 
 Uden hjemkomsttidspunkt holder fraværet blot fraværstemperaturen med brugsvandet slukket, til det slås fra.

@@ -1522,22 +1522,9 @@
        "hash": "#fravaer",
        "name": "Fravær",
        "icon": "mdi:bag-suitcase",
-       "entity": "switch.vp_ude",
+       "entity": "sensor.vp_fravaer_status",
        "button_type": "name",
        "state_content": "{{ states('sensor.vp_fravaer_status') }}",
-       "trigger": [
-        {
-         "condition": "state",
-         "entity": "switch.vp_ude",
-         "state": "on"
-        },
-        {
-         "condition": "state",
-         "entity": "datetime.vp_hjemkomst",
-         "state": "unknown"
-        }
-       ],
-       "trigger_close": false,
        "cards": [
         {
          "type": "entities",
