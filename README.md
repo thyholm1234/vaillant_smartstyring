@@ -27,12 +27,24 @@ Hver kvarter beregnes en **plan for de næste op til 48 timer** (dynamisk progra
 
 `pris = (elpris + kWh-straf) · varme / COP  +  komfortstraf · (afvigelse fra basis)²`
 
-COP kommer fra den lærte model, husets varmebehov (inkl. sol og vind) fra den lærte varmebehovsmodel, og husets varmekapacitet fra `VP plan husets varmekapacitet` (eller lært, hvis du har en rumføler). Den planlagte rumtemperatur skrives som måltemperatur til VRC700 (afrundet til 0,5 °C). Beskyttelser (failsafe, bagud, kulde), pause og ude/ferie har altid forrang. Slå planen fra med `VP optimeret rumplan (MPC)` for at gå tilbage til de faste tillæg/fradrag.
+COP kommer fra den lærte model, husets varmebehov (inkl. sol og vind) fra den lærte varmebehovsmodel, og husets varmekapacitet fra `VP plan husets varmekapacitet` (eller lært, hvis du har en rumføler). Den planlagte rumtemperatur skrives som måltemperatur til VRC700 (afrundet til 0,5 °C). Beskyttelser (failsafe, bagud, kulde), pause og fravær har altid forrang (under fravær med hjemkomst bruges planen til genopvarmningen, se nedenfor). Slå planen fra med `VP optimeret rumplan (MPC)` for at gå tilbage til de faste tillæg/fradrag.
 Justér med `VP plan komfortstraf` (højere = mere stabil temperatur), `VP plan kWh-straf` og min/max varmeeffekt.
 
 **Backtest kører altid.** Hver time gemmes behov, COP og pris. Efter hvert døgn beregnes varmeudgiften i tre scenarier med samme COP-model, så kun *timingen* tæller: *uden flytning*, *faktisk* og *ideel* (fuld forudsigelse). Sensorerne `VP backtest …` viser opnået besparelse, mulig besparelse og effektivitet de seneste 7 døgn. Testsuiten kræver desuden, at planlæggeren aldrig er dyrere end ingen flytning. Eget historik-data kan prøves med `python3 tools/backtest_csv.py data.csv` (kolonner: start, q, need, cop, price).
 
 Første fane i dashboardet (**Plan**) viser rumtemperatur (plan, faktisk, bånd), kompressor og temperaturer, forventet mod faktisk el/varme/omkostning, el- og varmepris, og backtest pr. døgn. Kræver `apexcharts-card` og `mushroom`.
+
+## Fravær med hjemkomsttidspunkt
+Slå `VP fravær` (switch.vp_ude) til, når I tager af sted, og sæt `VP hjemkomst` (dato og klokkeslæt):
+- Huset holdes på `VP fraværstemperatur` (standard 15 °C), og **brugsvandet slukkes** (VRC700 `HwcOpMode` = off). Kun radiatorerne får varme.
+- **Genopvarmning før hjemkomst:** MPC-planen får lov at lade huset falde til fraværstemperaturen uden komfortstraf (og varmer aldrig over basis i det tomme hus). Fra en time før ankomst skal huset være højst 0,5 K under dagbasis. Planen lægger selv genopvarmningen i de billigste timer ud fra den lærte COP, varmebehov og kapacitet. Ligger hjemkomst uden for planens horisont, holdes fraværstemperaturen. Uden MPC bruges et skøn (kapacitet × ΔT / overskudseffekt + 25 %).
+- **Varmt vand ved ankomst:** inden for `VP vand søgevindue` før ankomst tændes brugsvandet igen, og beholderen opvarmes i de billigste kvarterer til `VP varmt vand basis`. Er legionella forfalden ved hjemkomst (og `VP legionella` er slået til), opvarmes der i stedet til legionella-temperaturen.
+- Fraværet **slutter af sig selv** ved hjemkomsttidspunktet, og tidspunktet ryddes. Sættes en ny dato, forlænges fraværet (og brugsvandet slukkes igen, hvis det var tændt til den gamle).
+- `VP jeg er hjemme` (knap) eller tjenesten `vaillant_smartstyring.home_now` afslutter fraværet med det samme og varmer brugsvand nu, hvis beholderen er under basis.
+- **Beskeder** ved start på genopvarmningen og når vandet er klar sendes til notify-tjenesten i `VP besked-tjeneste` (fx `notify.mobile_app_telefon`); tom = Home Assistant-notifikation.
+- `VP fravær status` viser fasen og har attributter med hjemkomst, genopvarmningsstart, forventet temperatur ved ankomst og varmtvandsplanen.
+
+Uden hjemkomsttidspunkt holder fraværet blot fraværstemperaturen med brugsvandet slukket, til det slås fra.
 
 ## Selvlæring
 Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever genstart; nulstil med `learning_reset`):
@@ -64,13 +76,13 @@ Ved første start overtager integrationen værdierne fra de gamle hjælpere (`in
 ## Blød start
 - **Basis fra VRC700:** Ved første start sættes *VP rum dag basis*, *rum nat basis* og *varmt vand basis* til det, VRC700 står på (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`). Der skrives intet, før de er hentet. Har du allerede sat basisværdier, beholdes de.
 - **Indkøring:** Afvigelserne fra basis (pristillæg/-fradrag og MPC-planens forskydning) starter ved 25 % og vokser til fuld styrke over *VP indkøring dage* (standard 21). Det går hurtigere, hvis varmebehovsmodellen bliver sikker før tid. Sensoren `VP indkøring` viser den aktuelle styrke i %. Sæt dagene til 0 for at styre med fuld styrke med det samme.
-- **Små skridt:** Rummålene flyttes højst 0,5 °C pr. 30 min, også efter indkøringen. Ude/ferie, pause og fejlsikring slår igennem med det samme.
+- **Små skridt:** Rummålene flyttes højst 0,5 °C pr. 30 min, også efter indkøringen. Fravær, pause og fejlsikring slår igennem med det samme.
 
 Entiteterne hedder `sensor.vp_…`, `number.vp_…`, `switch.vp_…`, `select.vp_…`, `time.vp_…`, `text.vp_…` (fast `entity_id`, uafhængigt af enhedsnavn).
 
 ## Tjenester
 `vaillant_smartstyring.` `pause` · `resume` · `quick_veto` · `stop_special_modes` · `hot_water_now` · `poll_all` ·
-`parameter_load` · `parameter_write` · `schedule_load` · `schedule_save` · `week_load` · `week_save` · `week_copy` · `reload_schedules` · `scop_reset`
+`parameter_load` · `parameter_write` · `schedule_load` · `schedule_save` · `week_load` · `week_save` · `week_copy` · `reload_schedules` · `scop_reset` · `learning_reset` · `home_now`
 
 ## Dashboard
 `dashboard/varmepumpe.json` er et komplet dashboard (8 faner) til integrationens entiteter. Opret et tomt dashboard, åbn *Rediger → Rå konfigurationseditor* og indsæt filen.

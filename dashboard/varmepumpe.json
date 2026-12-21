@@ -749,12 +749,12 @@
          ],
          "chip": {
           "type": "template",
-          "content": "Ude/ferie",
-          "icon": "mdi:airplane",
+          "content": "{{ 'Fravær · ' ~ states('sensor.vp_fravaer_status') ~ ((' · hjem ' ~ (states('datetime.vp_hjemkomst')|as_datetime|as_local).strftime('%d/%m %H:%M')) if states('datetime.vp_hjemkomst') not in ['unknown','unavailable'] else '') }}",
+          "icon": "mdi:bag-suitcase",
           "icon_color": "purple",
           "tap_action": {
-           "action": "more-info",
-           "entity": "switch.vp_ude"
+           "action": "navigate",
+           "navigation_path": "/varme-pumpe/prisstyring"
           }
          }
         }
@@ -2220,7 +2220,7 @@
       {
        "type": "tile",
        "entity": "switch.vp_ude",
-       "name": "Ude / ferie"
+       "name": "Fravær"
       },
       {
        "type": "tile",
@@ -4724,25 +4724,36 @@
       },
       {
        "type": "entities",
-       "title": "Ude / ferie",
+       "title": "Fravær",
        "entities": [
         {
          "entity": "switch.vp_ude",
-         "name": "Ude / ferie"
+         "name": "Fravær"
         },
         {
-         "entity": "number.vp_ude_saenkning",
-         "name": "Rum sænkes med"
+         "entity": "datetime.vp_hjemkomst",
+         "name": "Hjemkomst"
         },
         {
          "entity": "number.vp_ude_min_rumtemp",
-         "name": "Men aldrig under"
+         "name": "Fraværstemperatur"
         },
         {
-         "entity": "number.vp_ude_vand_saenkning",
-         "name": "Varmt vand sænkes med"
+         "entity": "button.vp_jeg_er_hjemme",
+         "name": "Jeg er hjemme"
+        },
+        {
+         "entity": "text.vp_besked_tjeneste",
+         "name": "Besked til (notify-tjeneste)"
         }
        ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "markdown",
+       "content": "{%- set s = states.sensor.vp_fravaer_status -%}\n{%- set a = s.attributes if s else {} -%}\n{%- macro t(x) -%}{{ (x|as_datetime|as_local).strftime('%a %d/%m kl. %H:%M')|replace('Mon','man')|replace('Tue','tir')|replace('Wed','ons')|replace('Thu','tor')|replace('Fri','fre')|replace('Sat','lør')|replace('Sun','søn') if x else '–' }}{%- endmacro -%}\n{%- if is_state('switch.vp_ude','on') %}\n**✈️ {{ s.state|capitalize }}**\n\n| | |\n|:--|:--|\n| Hjemkomst | {{ t(a.hjemkomst) if a.hjemkomst else 'ikke sat – huset holdes på ' ~ a.fravaerstemp|int ~ ' °C' }} |\n{%- if a.hjemkomst %}\n| Fraværstemperatur | {{ a.fravaerstemp }} °C |\n| Genopvarmning starter | {{ t(a.genopvarmning_start) }} ({{ a.planlagt_af }}) |\n| Forventet ved ankomst | {{ a.forventet_temp_ankomst ~ ' °C' if a.forventet_temp_ankomst is not none else '–' }} |\n| Brugsvand | {{ '✅ klar' if a.vand_klar else ('opvarmes ' ~ t(a.vand_start) if a.vand_start else 'slukket – planlægges ' ~ states('number.vp_vand_soegevindue')|int ~ ' t før ankomst') }} · mål {{ a.vand_maal|int }} °C{{ ' (legionella)' if a.legionella }} · beholder nu {{ a.beholder }} °C |\n{%- endif %}\n{%- else %}\nSlå **Fravær** til, når I tager af sted, og sæt **Hjemkomst**. Huset holdes på {{ states('number.vp_ude_min_rumtemp')|float|round(1) }} °C, brugsvandet slukkes, og planen varmer huset og vandet op i de billigste timer, så alt er klar ved ankomst. Besked sendes til {{ states('text.vp_besked_tjeneste') or 'Home Assistant' }}.\n{%- endif %}",
        "grid_options": {
         "columns": "full"
        }
