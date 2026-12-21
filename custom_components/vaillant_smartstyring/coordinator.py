@@ -31,7 +31,7 @@ from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
 AWAY_DEFAULT = {"active": False, "hwc_prev": None, "hwc_off": False, "water_done_for": None,
-                "reheat_notified_for": None, "recover_until": None}
+                "reheat_notified_for": None, "recover_until": None, "since": None}
 
 
 def _num(hass: HomeAssistant, entity_id: str, default: float | None = None) -> float | None:
@@ -873,7 +873,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not ebus_ok:
                 return None                       # prøv igen, når eBUS svarer
             cur = (self.hass.states.get(self.e("hwcopmode")) or _Dummy).state
-            a.update(AWAY_DEFAULT, active=True, hwc_prev=cur if cur in ("auto", "day") else "auto")
+            a.update(AWAY_DEFAULT, active=True, hwc_prev=cur if cur in ("auto", "day") else "auto",
+                     since=now.isoformat())
             await self._hwc_off()
             await self._logbook("Varmepumpe", "Fravær startet – fraværstemperatur, brugsvand slukket")
             await self._save()
@@ -882,6 +883,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         if not a["active"]:
             return None
+        if not a.get("since"):                    # fravær startet før denne version
+            a["since"] = now.isoformat()
         home_at = self._home_at(now)
         hts = home_at.timestamp() if home_at else None
         # hjemkomst udsat (eller fjernet), efter at brugsvandet er tændt for den gamle: sluk igen
@@ -989,7 +992,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save()
         # brugsvandet
         storage = _num(self.hass, self.e("hwcstoragetemp"), 45) or 45
-        leg = bool(self.sw["legionella"]) and logic.legionella_due(self.leg_last, home_at, p)
+        since = dt_util.parse_datetime(a.get("since") or "") or now
+        leg = bool(self.sw["legionella"]) and (home_at - since) > timedelta(days=p["fravaer_legionella_dage"])
+        attrs["fravaer_dage"] = round((home_at - since).total_seconds() / 86400, 1)
         req = float(p["legionella_temp"] if leg else p["varmt_vand_basis"])
         blocks = logic.water_plan_until(dhw_slots, now, storage, home_at, req, {**p, **self._tank_params()})
         blk = blocks[0] if blocks else None

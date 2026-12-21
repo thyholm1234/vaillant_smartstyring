@@ -353,7 +353,7 @@ async def test_away_with_arrival(hass, setup, mqtt_mock, freezer):
         s = st.get("sensor.vp_fravaer_status")
         assert s.state.startswith(("genopvarmer", "varmer brugsvand")), s.state
         assert s.attributes["genopvarmning_start"] is not None
-        assert s.attributes["vand_maal"] in (50, 60)
+        assert s.attributes["vand_maal"] == 50 and s.attributes["legionella"] is False   # fravær under 6 dage
         assert st.get("sensor.vp_mal_rum_dag").state == "18.5"                       # basis 20 − 1,5 ved ankomst
         assert st.get("sensor.vp_mal_rum_nat").state == "18.5"                       # også om natten
         vs = dt_util.parse_datetime(s.attributes["vand_start"])                       # planlagt opladning før ankomst
@@ -474,3 +474,17 @@ async def test_recover_after_arrival_holds_until_cheap(hass, setup, mqtt_mock):
     assert coord._recover_cap(now, "billig", "billig", 21.0, 18.0) == (21.0, 18.0)  # billig strøm: slip
     assert coord.away["recover_until"] is None
     assert st.get("number.vp_fravaer_ankomst_under").state == "1.5"
+
+
+async def test_away_legionella_only_after_long_absence(hass, setup, mqtt_mock):
+    st = hass.states
+    with patch("asyncio.sleep", _fast):
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_legionella"}, blocking=True)
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await _set_home(hass, dt_util.now() + timedelta(days=5))
+        a = st.get("sensor.vp_fravaer_status").attributes
+        assert a["legionella"] is False and a["vand_maal"] == 50
+        await _set_home(hass, dt_util.now() + timedelta(days=7))
+        a = st.get("sensor.vp_fravaer_status").attributes
+        assert a["legionella"] is True and a["vand_maal"] == 60 and a["fravaer_dage"] >= 7
+    assert st.get("number.vp_fravaer_ankomst_under").attributes["friendly_name"].endswith("VP hjemkomst temp. offset")

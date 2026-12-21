@@ -1543,7 +1543,11 @@
           },
           {
            "entity": "number.vp_fravaer_ankomst_under",
-           "name": "Ved hjemkomst under velkomst"
+           "name": "Hjemkomst temp. offset"
+          },
+          {
+           "entity": "number.vp_fravaer_legionella_dage",
+           "name": "Legionella ved fravær over"
           },
           {
            "entity": "button.vp_jeg_er_hjemme",
@@ -5346,7 +5350,11 @@
         },
         {
          "entity": "number.vp_fravaer_ankomst_under",
-         "name": "Ved hjemkomst under velkomst"
+         "name": "Hjemkomst temp. offset"
+        },
+        {
+         "entity": "number.vp_fravaer_legionella_dage",
+         "name": "Legionella ved fravær over"
         },
         {
          "entity": "button.vp_jeg_er_hjemme",

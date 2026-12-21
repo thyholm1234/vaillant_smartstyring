@@ -62,7 +62,9 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     # fravær (switch vp_ude): fast rumtemperatur, brugsvand slukket; nøglen er bevaret fra den gamle "ude min rumtemp"
     ("ude_min_rumtemp", "VP fraværstemperatur", 8, 20, 0.5, "°C", 15),
     # ved hjemkomst må huset være så meget under dagbasis; temperaturen holdes derefter til billig strøm
-    ("fravaer_ankomst_under", "VP fravær ankomst under basis", 0, 3, 0.5, "K", 1.5),
+    ("fravaer_ankomst_under", "VP hjemkomst temp. offset", 0, 3, 0.5, "K", 1.5),
+    # legionella før hjemkomst kun efter fravær længere end dette (vandet har stået stille)
+    ("fravaer_legionella_dage", "VP fravær legionella efter", 1, 21, 1, "d", 6),
     ("veto_temp", "VP veto temp", 5, 30, 0.5, "°C", 21),
     ("forvarm_timer_for_dyr_periode", "VP forvarm timer før dyr periode", 0.5, 6, 0.5, "h", 2),
     ("forvarm_min_prisforhold", "VP forvarm min. prisforhold", 1, 3, 0.05, "x", 1.25),
