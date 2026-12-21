@@ -1,6 +1,6 @@
 """Lav NIBE-udgaven af dashboardet ud fra dashboard/varmepumpe.json.
 
-    python3 tools/nibe_dashboard.py dashboard/varmepumpe.json <entiteter.txt> <hydraulik.json> <ud.json>
+    python3 tools/nibe_dashboard.py dashboard/varmepumpe.json <entiteter.txt> <hydraulik.json> <ud.json> [--bubble]
 
 * ebusd-entiteter oversættes til NIBE (myUplink) hvor der findes et modstykke.
 * Kort der stadig peger på noget, anlægget ikke har, fjernes (i entities-kort kun den enkelte række).
@@ -151,6 +151,9 @@ def nibe_views() -> list[dict]:
             "_filter_prefix": [f"sensor.{D}_", f"sensor.{E}_", f"binary_sensor.{D}_"]}]}]}]
 
 
+BUBBLE = "--bubble" in sys.argv       # Bubble Card installeret på målet: behold fravær-popuppen
+
+
 def native(card: dict) -> list[dict]:
     """Ingen HACS-kort på målet: mushroom-chips → markdown-linje, bubble-card pop-up → almindelige kort."""
     t = card.get("type")
@@ -161,7 +164,7 @@ def native(card: dict) -> list[dict]:
             parts.append((f'<ha-icon icon="{icon}"></ha-icon> ' if icon else "") + ch.get("content", ""))
         return [{"type": "markdown", "text_only": True,
                  "content": "<center>" + " &nbsp;·&nbsp; ".join(parts) + "</center>"}]
-    if t == "custom:bubble-card" and card.get("card_type") == "pop-up":
+    if t == "custom:bubble-card" and card.get("card_type") == "pop-up" and not BUBBLE:
         return [{"type": "heading", "heading": card.get("name", ""), "icon": card.get("icon")}] + card.get("cards", [])
     return [card]
 
@@ -176,6 +179,14 @@ def build(src: dict, have: set[str], hydraulic: dict) -> dict:
         secs = [s for s in (clean_section(s, have) for s in v.get("sections", [])) if s]
         for sec in secs:
             sec["cards"] = [n for c in sec["cards"] for n in native(c)]
+        if v.get("path") == "oversigt" and BUBBLE:     # popuppen åbnes fra en flise (kortet røres ikke)
+            for sec in secs:
+                if sec["cards"] and sec["cards"][0].get("type") == "markdown":
+                    sec["cards"].append({"type": "tile", "entity": "sensor.vp_fravaer_status", "name": "Fravær",
+                                         "icon": "mdi:bag-suitcase", "vertical": False,
+                                         "tap_action": {"action": "navigate", "navigation_path": "#fravaer"},
+                                         "icon_tap_action": {"action": "navigate", "navigation_path": "#fravaer"}})
+                    break
         if v.get("path") == "oversigt":
             secs.insert(0, {"type": "grid", "column_span": 2, "cards": [hydraulic]})
         v["sections"] = secs
@@ -192,6 +203,7 @@ def build(src: dict, have: set[str], hydraulic: dict) -> dict:
 
 
 if __name__ == "__main__":
+    sys.argv = [a for a in sys.argv if a != "--bubble"]
     src = json.load(open(sys.argv[1]))
     have = {ln.strip() for ln in open(sys.argv[2]) if ln.strip()}
     hyd = json.load(open(sys.argv[3]))

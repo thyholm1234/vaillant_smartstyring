@@ -650,6 +650,21 @@
        "type": "markdown",
        "text_only": true,
        "content": "<center><ha-icon icon=\"{{ 'mdi:water-boiler' if 'hwc' in states('sensor.vp_driftsstatus') else 'mdi:heat-pump' }}\"></ha-icon> {% set s=states('sensor.vp_driftsstatus') %}{% set m={'standby':'Standby','frost_protect':'Frostsikring','heat_prerun':'Starter','heat_overrun':'Efterløb','heat_compressor_active':'Varmer','heat_compressor_shutdown':'Stopper','heat_compressor_blocked':'Blokeret','hwc_prerun':'Starter (vand)','hwc_compressor_active':'Varmt vand','hwc_overrun':'Efterløb (vand)','hwc_compressor_blocked':'Blokeret (vand)','heat_immersion_heater_active':'Elpatron','hwc_immersion_heater_active':'Elpatron (vand)'} %}{{ m.get(s, 'Afrimning' if 'defrost' in s else s|replace('_',' ')|capitalize) }} &nbsp;·&nbsp; <ha-icon icon=\"mdi:gauge\"></ha-icon> COP {{ (states('sensor.vp_cop')|float(0))|round(1)|string|replace('.',',') }} &nbsp;·&nbsp; <ha-icon icon=\"mdi:cash\"></ha-icon> {{ (states('sensor.stromligning_current_price_vat')|float(0))|round(2)|string|replace('.',',') }} kr &nbsp;·&nbsp; <ha-icon icon=\"mdi:thermometer\"></ha-icon> {{ (states('sensor.udenfor_vvm_310_3x400v_outdoor_temperature')|float(0))|round(1)|string|replace('.',',') }} °C &nbsp;·&nbsp; <ha-icon icon=\"mdi:water-thermometer\"></ha-icon> {{ (states('sensor.udenfor_vvm_310_3x400v_hot_water_top_bt7')|float(0))|round(0)|string|replace('.',',') }} °C &nbsp;·&nbsp; <ha-icon icon=\"mdi:robot\"></ha-icon> {{ 'Prisstyring' if is_state('switch.vp_smart_prisstyring','on') else 'Basis' }} &nbsp;·&nbsp; </center>"
+      },
+      {
+       "type": "tile",
+       "entity": "sensor.vp_fravaer_status",
+       "name": "Fravær",
+       "icon": "mdi:bag-suitcase",
+       "vertical": false,
+       "tap_action": {
+        "action": "navigate",
+        "navigation_path": "#fravaer"
+       },
+       "icon_tap_action": {
+        "action": "navigate",
+        "navigation_path": "#fravaer"
+       }
       }
      ],
      "column_span": 2
@@ -1376,50 +1391,57 @@
      "type": "grid",
      "cards": [
       {
-       "type": "heading",
-       "heading": "Fravær",
-       "icon": "mdi:bag-suitcase"
-      },
-      {
-       "type": "entities",
-       "entities": [
+       "type": "custom:bubble-card",
+       "card_type": "pop-up",
+       "hash": "#fravaer",
+       "name": "Fravær",
+       "icon": "mdi:bag-suitcase",
+       "entity": "sensor.vp_fravaer_status",
+       "button_type": "name",
+       "state_content": "{{ states('sensor.vp_fravaer_status') }}",
+       "cards": [
         {
-         "entity": "switch.vp_ude",
-         "name": "Fravær"
+         "type": "entities",
+         "entities": [
+          {
+           "entity": "switch.vp_ude",
+           "name": "Fravær"
+          },
+          {
+           "entity": "datetime.vp_hjemkomst",
+           "name": "Hjemkomst"
+          },
+          {
+           "entity": "number.vp_ude_min_rumtemp",
+           "name": "Fraværstemperatur"
+          },
+          {
+           "entity": "number.vp_fravaer_ankomst_under",
+           "name": "Hjemkomst temp. offset"
+          },
+          {
+           "entity": "number.vp_fravaer_legionella_dage",
+           "name": "Legionella ved fravær over"
+          },
+          {
+           "entity": "button.vp_jeg_er_hjemme",
+           "name": "Jeg er hjemme"
+          },
+          {
+           "entity": "text.vp_besked_tjeneste",
+           "name": "Besked til (notify-tjeneste)"
+          }
+         ]
         },
         {
-         "entity": "datetime.vp_hjemkomst",
-         "name": "Hjemkomst"
+         "type": "markdown",
+         "content": "{%- set s = states.sensor.vp_fravaer_status -%}\n{%- set a = s.attributes if s else {} -%}\n{%- macro t(x) -%}{{ (x|as_datetime|as_local).strftime('%a %d/%m kl. %H:%M')|replace('Mon','man')|replace('Tue','tir')|replace('Wed','ons')|replace('Thu','tor')|replace('Fri','fre')|replace('Sat','lør')|replace('Sun','søn') if x else '–' }}{%- endmacro -%}\n{%- if is_state('switch.vp_ude','on') %}\n**✈️ {{ s.state|capitalize }}**\n\n| | |\n|:--|:--|\n| Hjemkomst | {{ t(a.hjemkomst) if a.hjemkomst else 'ikke sat – huset holdes på ' ~ a.fravaerstemp|int ~ ' °C' }} |\n{%- if a.hjemkomst %}\n| Fraværstemperatur | {{ a.fravaerstemp }} °C |\n| Genopvarmning starter | {{ t(a.genopvarmning_start) }} ({{ a.planlagt_af }}) |\n| Forventet ved ankomst | {{ a.forventet_temp_ankomst ~ ' °C' if a.forventet_temp_ankomst is not none else '–' }} |\n| Brugsvand | {{ '✅ klar' if a.vand_klar else ('opvarmes ' ~ t(a.vand_start) if a.vand_start else 'slukket – planlægges ' ~ states('number.vp_vand_soegevindue')|int ~ ' t før ankomst') }} · mål {{ a.vand_maal|int }} °C{{ ' (legionella)' if a.legionella }} · beholder nu {{ a.beholder }} °C |\n{%- endif %}\n{%- else %}\nSlå **Fravær** til, når I tager af sted, og sæt **Hjemkomst**. Huset holdes på {{ states('number.vp_ude_min_rumtemp')|float|round(1) }} °C, brugsvandet slukkes, og planen varmer huset og vandet op i de billigste timer, så alt er klar ved ankomst. Besked sendes til {{ states('text.vp_besked_tjeneste') or 'Home Assistant' }}.\n{%- endif %}"
         },
         {
-         "entity": "number.vp_ude_min_rumtemp",
-         "name": "Fraværstemperatur"
-        },
-        {
-         "entity": "number.vp_fravaer_ankomst_under",
-         "name": "Hjemkomst temp. offset"
-        },
-        {
-         "entity": "number.vp_fravaer_legionella_dage",
-         "name": "Legionella ved fravær over"
-        },
-        {
-         "entity": "button.vp_jeg_er_hjemme",
-         "name": "Jeg er hjemme"
-        },
-        {
-         "entity": "text.vp_besked_tjeneste",
-         "name": "Besked til (notify-tjeneste)"
+         "type": "markdown",
+         "content": "{%- set s = states.sensor.vp_fravaer_status -%}\n{%- set a = s.attributes if s else {} -%}\n{%- macro kr(x) -%}{{ '%.0f'|format(x|float(0)) }} kr{%- endmacro -%}\n{%- macro n1(x) -%}{{ ('%.1f'|format(x|float(0)))|replace('.', ',') }}{%- endmacro -%}\n{%- if a.besparelse_kr is defined %}\n### 💰 Beregnet besparelse · {{ a.besparelse_periode }}{% if a.besparelse_periode == 'til hjemkomst' %} ({{ (a.besparelse_timer / 24)|round(1)|replace('.', ',') }} døgn){% endif %}\n\n**ca. {{ kr(a.besparelse_kr) }}** · {{ n1(a.besparelse_kwh_el) }} kWh el · {{ a.besparelse_pct|int }} % af el til varme og brugsvand\n\n| | el | kr |\n|:--|--:|--:|\n| Rumvarme ({{ n1(a.besparelse_varme_kwh) }} kWh varme mindre, laveste {{ n1(a.besparelse_laveste_temp) }} °C) | {{ n1(a.besparelse_rum_kwh_el) }} kWh | {{ kr(a.besparelse_rum_kr) }} |\n| Brugsvand (beholder ned til ca. {{ a.besparelse_beholder_slut|round(0)|int }} °C, opvarmes før ankomst) | {{ n1(a.besparelse_vand_kwh_el) }} kWh | {{ kr(a.besparelse_vand_kr) }} |\n\n<sub>Beregnet med husets lærte varmetab ({{ states('sensor.vp_laering_varmetab') }} W/K), varmekapacitet, sol og vind, varmepumpens lærte COP, beholderens afkøling, vejrprognosen og elpriserne ({{ a.besparelse_kendte_priser_pct }} % kendte priser, resten gennemsnit). Genopvarmningen før ankomst er trukket fra. Modellernes tillid: {{ (a.besparelse_tillid * 100)|round(0)|int }} %.</sub>\n{%- endif %}\n"
         }
        ]
-      },
-      {
-       "type": "markdown",
-       "content": "{%- set s = states.sensor.vp_fravaer_status -%}\n{%- set a = s.attributes if s else {} -%}\n{%- macro t(x) -%}{{ (x|as_datetime|as_local).strftime('%a %d/%m kl. %H:%M')|replace('Mon','man')|replace('Tue','tir')|replace('Wed','ons')|replace('Thu','tor')|replace('Fri','fre')|replace('Sat','lør')|replace('Sun','søn') if x else '–' }}{%- endmacro -%}\n{%- if is_state('switch.vp_ude','on') %}\n**✈️ {{ s.state|capitalize }}**\n\n| | |\n|:--|:--|\n| Hjemkomst | {{ t(a.hjemkomst) if a.hjemkomst else 'ikke sat – huset holdes på ' ~ a.fravaerstemp|int ~ ' °C' }} |\n{%- if a.hjemkomst %}\n| Fraværstemperatur | {{ a.fravaerstemp }} °C |\n| Genopvarmning starter | {{ t(a.genopvarmning_start) }} ({{ a.planlagt_af }}) |\n| Forventet ved ankomst | {{ a.forventet_temp_ankomst ~ ' °C' if a.forventet_temp_ankomst is not none else '–' }} |\n| Brugsvand | {{ '✅ klar' if a.vand_klar else ('opvarmes ' ~ t(a.vand_start) if a.vand_start else 'slukket – planlægges ' ~ states('number.vp_vand_soegevindue')|int ~ ' t før ankomst') }} · mål {{ a.vand_maal|int }} °C{{ ' (legionella)' if a.legionella }} · beholder nu {{ a.beholder }} °C |\n{%- endif %}\n{%- else %}\nSlå **Fravær** til, når I tager af sted, og sæt **Hjemkomst**. Huset holdes på {{ states('number.vp_ude_min_rumtemp')|float|round(1) }} °C, brugsvandet slukkes, og planen varmer huset og vandet op i de billigste timer, så alt er klar ved ankomst. Besked sendes til {{ states('text.vp_besked_tjeneste') or 'Home Assistant' }}.\n{%- endif %}"
-      },
-      {
-       "type": "markdown",
-       "content": "{%- set s = states.sensor.vp_fravaer_status -%}\n{%- set a = s.attributes if s else {} -%}\n{%- macro kr(x) -%}{{ '%.0f'|format(x|float(0)) }} kr{%- endmacro -%}\n{%- macro n1(x) -%}{{ ('%.1f'|format(x|float(0)))|replace('.', ',') }}{%- endmacro -%}\n{%- if a.besparelse_kr is defined %}\n### 💰 Beregnet besparelse · {{ a.besparelse_periode }}{% if a.besparelse_periode == 'til hjemkomst' %} ({{ (a.besparelse_timer / 24)|round(1)|replace('.', ',') }} døgn){% endif %}\n\n**ca. {{ kr(a.besparelse_kr) }}** · {{ n1(a.besparelse_kwh_el) }} kWh el · {{ a.besparelse_pct|int }} % af el til varme og brugsvand\n\n| | el | kr |\n|:--|--:|--:|\n| Rumvarme ({{ n1(a.besparelse_varme_kwh) }} kWh varme mindre, laveste {{ n1(a.besparelse_laveste_temp) }} °C) | {{ n1(a.besparelse_rum_kwh_el) }} kWh | {{ kr(a.besparelse_rum_kr) }} |\n| Brugsvand (beholder ned til ca. {{ a.besparelse_beholder_slut|round(0)|int }} °C, opvarmes før ankomst) | {{ n1(a.besparelse_vand_kwh_el) }} kWh | {{ kr(a.besparelse_vand_kr) }} |\n\n<sub>Beregnet med husets lærte varmetab ({{ states('sensor.vp_laering_varmetab') }} W/K), varmekapacitet, sol og vind, varmepumpens lærte COP, beholderens afkøling, vejrprognosen og elpriserne ({{ a.besparelse_kendte_priser_pct }} % kendte priser, resten gennemsnit). Genopvarmningen før ankomst er trukket fra. Modellernes tillid: {{ (a.besparelse_tillid * 100)|round(0)|int }} %.</sub>\n{%- endif %}\n"
       }
      ]
     }
