@@ -1594,12 +1594,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 off = int(p["basis_forskydning"])
                 ok = await self._nibe_write(off, stop, start, self._nibe_prev_demand)
                 dem = hass.states.get(ids["demand"])
-                if ok and cur_off == off and cur_stop == stop and cur_start == start and (
+                # myUplink viser først nye værdier efter et stykke tid: kun færdig, når intet er sendt i 3 min
+                # og NIBE viser basis (ellers kan en netop sendt fraværsværdi dukke op bagefter)
+                quiet = self._since_sent() > 180
+                if ok and quiet and cur_off == off and cur_stop == stop and cur_start == start and (
                         not self._nibe_prev_demand or (dem and dem.state == self._nibe_prev_demand)):
                     self._nibe_active = False
                     await self._save()
                 return                       # ingen spejling, før NIBE står på basis igen
-            if (dt_util.utcnow() - self._state_since).total_seconds() > 180:
+            if (dt_util.utcnow() - self._state_since).total_seconds() > 180 and self._since_sent() > 600:
                 if cur_off is not None and nibe.OFFSET_MIN <= cur_off <= nibe.OFFSET_MAX:
                     p["basis_forskydning"] = float(round(cur_off))
                 if cur_stop is not None and 35 <= cur_stop <= 60:
@@ -1628,6 +1631,12 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._force_until and (self._force_until <= now or (storage is not None and storage >= stop - 0.5)):
             self._force_until = None
         await self._nibe_write(off, stop, start, "Normal")
+
+    def _since_sent(self) -> float:
+        """Sekunder siden integrationen sidst sendte en værdi til NIBE."""
+        if not self._sent:
+            return 1e9
+        return dt_util.utcnow().timestamp() - max(t for _v, t in self._sent.values())
 
     async def _nibe_send(self, domain: str, entity_id: str, value) -> bool:
         """Send kun, hvis værdien ikke allerede er sendt inden for 3 min (myUplink er lang tid om at vise den)."""

@@ -171,6 +171,8 @@ async def test_shadow_mode_writes_nothing_and_mirrors_basis(hass, nibe_setup):
     assert calls == []                                                 # skyggedrift: intet skrives
     hass.states.async_set(f"number.{D}_offset", "3")                  # ændret i myUplink-appen
     coord._state_since = dt_util.utcnow() - timedelta(minutes=5)
+    coord._nibe_active = False                                         # tilbageskrivning er sket
+    coord._sent = {k: (v, t - 900) for k, (v, t) in coord._sent.items()}
     await coord.async_refresh()
     assert coord.p["basis_forskydning"] == 3.0
     assert calls == []
@@ -331,10 +333,42 @@ async def test_away_toggle_with_control_off_restores_nibe(hass, nibe_setup):
     coord._state_since = dt_util.utcnow() - timedelta(minutes=10)    # spejling ville ellers slå til
     assert coord.p["basis_forskydning"] == 1.0
     for _ in range(3):
-        coord._sent = {}
+        coord._sent = {k: (v, t - 400) for k, (v, t) in coord._sent.items()}   # myUplink har svaret
         await coord.async_refresh()
     assert hass.states.get(f"number.{D}_offset").state == "1.0"
     assert hass.states.get(f"select.{D}_hot_water_demand").state == "Economy"
     assert hass.states.get(f"number.{D}_stop_temp_normal").state in ("50", "50.0")
     assert not coord._nibe_active
     assert coord.p["basis_forskydning"] == 1.0
+
+
+async def test_restore_waits_for_myuplink(hass, nibe_setup):
+    """Fravær til/fra inden myUplink viser de nye værdier: tilbageskrivningen er ikke 'færdig' før det
+    er sket, og basis overtager aldrig integrationens egne værdier."""
+    _e, coord, calls = nibe_setup
+    await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
+    await hass.async_block_till_done()
+    hass.states.async_set(f"select.{D}_hot_water_demand", "Economy", {"options": ["Economy", "Normal", "Lux"]})
+    hass.states.async_set(f"number.{D}_offset", "1")
+    coord._nibe_active, coord._sent = False, {}
+    delayed = []
+
+    async def slow(self, domain, entity_id, value):      # myUplink: kaldet lykkes, men tilstanden kommer senere
+        calls.append((entity_id, value))
+        delayed.append((entity_id, value))
+        return True
+    with patch("custom_components.vaillant_smartstyring.coordinator.VaillantCoordinator._nibe_set", slow):
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await hass.async_block_till_done()
+        await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await hass.async_block_till_done()
+        assert coord._nibe_active                         # NIBE viser stadig basis, men der er lige sendt
+        for eid, val in delayed:                          # nu dukker fraværsværdierne op
+            st = hass.states.get(eid)
+            hass.states.async_set(eid, str(float(val)) if eid.startswith("number.") else val,
+                                  st.attributes if st else {})
+        coord._state_since = dt_util.utcnow() - timedelta(minutes=10)
+        await coord.async_refresh()
+        assert coord.p["basis_forskydning"] == 1.0         # ikke spejlet fra −10
+        assert coord._nibe_active
+        assert (f"number.{D}_offset", 1) in calls[-4:] or any(c == (f"number.{D}_offset", 1) for c in calls)
