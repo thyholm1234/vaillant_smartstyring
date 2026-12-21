@@ -903,6 +903,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "pause_until": self.pause_until,
         }
         data.update(await self._away_outputs(now, state, home_at, away_info, dhw_slots, ebus_ok))
+        if self.nibe and isinstance(data.get("reason"), str):
+            data["reason"] = data["reason"].replace("VRC700 røres ikke", "NIBE styrer selv (skyggedrift)")
         data["away"].update(self._away_savings(now, home_at if self.away["active"] else None, raw_slots, outside_now))
 
         self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured(),

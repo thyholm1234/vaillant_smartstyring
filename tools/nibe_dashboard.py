@@ -86,6 +86,11 @@ def clean_card(card: dict, have: set[str]) -> dict | None:
         if not [r for r in rows if not (isinstance(r, dict) and r.get("type") in ("section", "divider"))]:
             return None
         card = {**card, "entities": rows}
+    elif t == "custom:apexcharts-card" and "series" in card:
+        series = [x for x in card["series"] if not missing(x, have)]
+        if not series:
+            return None
+        card = {**card, "series": series}
     if t == "custom:bubble-card":
         kids = [k for k in (clean_card(c, have) for c in card.get("cards", [])) if k]
         return {**card, "cards": kids} if not missing({k: v for k, v in card.items() if k != "cards"}, have) else None

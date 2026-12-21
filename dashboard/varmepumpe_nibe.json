@@ -25,6 +25,101 @@
      "cards": [
       {
        "type": "custom:apexcharts-card",
+       "graph_span": "48h",
+       "span": {
+        "start": "day"
+       },
+       "now": {
+        "show": true,
+        "label": "nu"
+       },
+       "update_interval": "60s",
+       "apex_config": {
+        "chart": {
+         "height": 260
+        },
+        "legend": {
+         "show": true,
+         "position": "top"
+        },
+        "xaxis": {
+         "tooltip": {
+          "enabled": false
+         }
+        },
+        "stroke": {
+         "width": 2
+        }
+       },
+       "header": {
+        "show": true,
+        "title": "Rumtemperatur · plan, faktisk og komfortbånd",
+        "show_states": false
+       },
+       "series": [
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Planlagt",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#ffa726",
+         "stroke_width": 2,
+         "data_generator": "const t=(hass.states['sensor.vp_plan']?.attributes?.timeline)||[]; return t.map(x=>[new Date(x.t).getTime(), x.temp]);",
+         "extend_to": false
+        },
+        {
+         "entity": "sensor.vp_mal_rum_dag",
+         "name": "Måltemperatur til NIBE",
+         "type": "line",
+         "curve": "stepline",
+         "color": "#4fc3f7",
+         "stroke_width": 1,
+         "extend_to": false
+        },
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Min",
+         "type": "line",
+         "color": "#5c6bc0",
+         "stroke_width": 1,
+         "data_generator": "const a=hass.states['sensor.vp_plan']?.attributes; const t=(a?.timeline)||[]; return t.length?[[new Date(t[0].t).getTime()-24*3600e3,a.min],[new Date(t[t.length-1].t).getTime(),a.min]]:[];",
+         "show": {
+          "in_header": false,
+          "legend_value": false
+         }
+        },
+        {
+         "entity": "sensor.vp_plan",
+         "name": "Max",
+         "type": "line",
+         "color": "#ef5350",
+         "stroke_width": 1,
+         "data_generator": "const a=hass.states['sensor.vp_plan']?.attributes; const t=(a?.timeline)||[]; return t.length?[[new Date(t[0].t).getTime()-24*3600e3,a.max],[new Date(t[t.length-1].t).getTime(),a.max]]:[];",
+         "show": {
+          "in_header": false,
+          "legend_value": false
+         }
+        }
+       ],
+       "yaxis": [
+        {
+         "decimals": 1,
+         "apex_config": {
+          "title": {
+           "text": "°C"
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:apexcharts-card",
        "graph_span": "24h",
        "span": {
         "start": "hour",
@@ -635,6 +730,306 @@
        "heading": "Seneste døgn",
        "heading_style": "title",
        "icon": "mdi:chart-line"
+      },
+      {
+       "type": "conditional",
+       "conditions": [
+        {
+         "condition": "screen",
+         "media_query": "(min-width: 601px)"
+        }
+       ],
+       "card": {
+        "type": "custom:apexcharts-card",
+        "graph_span": "24h",
+        "header": {
+         "title": "Temperaturer 24 t",
+         "show": true,
+         "show_states": false,
+         "colorize_states": true
+        },
+        "yaxis": [
+         {
+          "id": "y0",
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "°C vand",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "tickAmount": 4,
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           }
+          }
+         },
+         {
+          "id": "y1",
+          "opposite": true,
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "°C rum/ude",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "tickAmount": 4,
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           }
+          }
+         }
+        ],
+        "series": [
+         {
+          "entity": "sensor.udenfor_vvm_310_3x400v_supply_line_eb101_bt12",
+          "name": "Fremløb",
+          "float_precision": 1,
+          "color": "#E5484D",
+          "yaxis_id": "y0",
+          "stroke_width": 2,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          }
+         },
+         {
+          "entity": "sensor.udenfor_vvm_310_3x400v_return_line_eb101_bt3",
+          "name": "Retur",
+          "float_precision": 1,
+          "color": "#3E63DD",
+          "yaxis_id": "y0",
+          "stroke_width": 2,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          }
+         },
+         {
+          "entity": "sensor.udenfor_vvm_310_3x400v_outdoor_temperature",
+          "name": "Ude",
+          "float_precision": 1,
+          "color": "#12A594",
+          "yaxis_id": "y1",
+          "stroke_width": 2,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          }
+         }
+        ],
+        "apex_config": {
+         "chart": {
+          "fontFamily": "inherit",
+          "toolbar": {
+           "show": false
+          },
+          "zoom": {
+           "enabled": false
+          },
+          "height": 280
+         },
+         "grid": {
+          "borderColor": "rgba(127,127,127,0.15)",
+          "strokeDashArray": 3,
+          "padding": {
+           "left": 8,
+           "right": 8
+          }
+         },
+         "legend": {
+          "show": true,
+          "position": "top",
+          "horizontalAlign": "left",
+          "fontSize": "12px"
+         },
+         "tooltip": {
+          "shared": true,
+          "intersect": false,
+          "followCursor": false,
+          "custom": "EVAL:({series, seriesIndex, dataPointIndex, w}) => {\n  const M = [{\"n\": \"Fremløb\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Retur\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Rum\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Ude\", \"u\": \"°C\", \"d\": 1}], g = w.globals, D = [\"søn\", \"man\", \"tir\", \"ons\", \"tor\", \"fre\", \"lør\"], MO = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];\n  const x0 = g.seriesX[seriesIndex][dataPointIndex], d = new Date(x0), p = n => String(n).padStart(2, '0');\n  const day = D[d.getDay()] + ' ' + d.getDate() + '. ' + MO[d.getMonth()], hm = p(d.getHours()) + ':' + p(d.getMinutes());\n  const title = 'h' === 'd' ? day : ('h' === 'dh' ? day + ' ' + hm : D[d.getDay()] + ' ' + hm);\n  let rows = '';\n  for (let i = 0; i < g.seriesX.length; i++) {\n    const m = M[i]; if (!m || m.skip || (g.collapsedSeriesIndices || []).includes(i)) continue;\n    const xs = g.seriesX[i], ys = g.series[i]; if (!xs || !xs.length) continue;\n    let k = -1, best = 1e18;\n    for (let j = 0; j < xs.length; j++) { const dd = Math.abs(xs[j] - x0); if (dd < best) { best = dd; k = j; } }\n    const tol = xs.length > 1 ? Math.max(...[1, 2, 3].map(q => Math.abs(xs[Math.min(q, xs.length - 1)] - xs[q - 1] || 0))) * 1.6 : 1e13;\n    const v = ys[k]; if (k < 0 || best > Math.max(tol, 60000) || v === null || v === undefined || isNaN(v)) continue;\n    const txt = Number(v).toFixed(m.d).replace('.', ',').replace('-', '\\u2212') + (m.u ? '\\u00a0' + m.u : '');\n    const col = (g.colors && g.colors[i]) || '#888';\n    rows += '<div class=\"apexcharts-tooltip-series-group apexcharts-active\" style=\"order:1;display:flex\"><span class=\"apexcharts-tooltip-marker\" style=\"background-color:' + col + '\"></span><div class=\"apexcharts-tooltip-text\"><div class=\"apexcharts-tooltip-y-group\"><span class=\"apexcharts-tooltip-text-y-label\">' + m.n + ': </span><span class=\"apexcharts-tooltip-text-y-value\">' + txt + '</span></div></div></div>';\n  }\n  return '<div class=\"apexcharts-tooltip-title\" style=\"font-family:inherit;font-size:12px\">' + title + '</div>' + rows;\n}"
+         },
+         "dataLabels": {
+          "enabled": false
+         },
+         "xaxis": {
+          "labels": {
+           "datetimeUTC": false
+          }
+         }
+        },
+        "grid_options": {
+         "columns": "full"
+        }
+       },
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "conditional",
+       "conditions": [
+        {
+         "condition": "screen",
+         "media_query": "(max-width: 600px)"
+        }
+       ],
+       "card": {
+        "type": "custom:apexcharts-card",
+        "graph_span": "12h",
+        "header": {
+         "title": "Temperaturer 12 t",
+         "show": true,
+         "show_states": false,
+         "colorize_states": true
+        },
+        "yaxis": [
+         {
+          "id": "y0",
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "°C vand",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "tickAmount": 4,
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           }
+          }
+         },
+         {
+          "id": "y1",
+          "opposite": true,
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "°C rum/ude",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "tickAmount": 4,
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           }
+          }
+         }
+        ],
+        "series": [
+         {
+          "entity": "sensor.udenfor_vvm_310_3x400v_supply_line_eb101_bt12",
+          "name": "Fremløb",
+          "float_precision": 1,
+          "color": "#E5484D",
+          "yaxis_id": "y0",
+          "stroke_width": 2,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          }
+         },
+         {
+          "entity": "sensor.udenfor_vvm_310_3x400v_return_line_eb101_bt3",
+          "name": "Retur",
+          "float_precision": 1,
+          "color": "#3E63DD",
+          "yaxis_id": "y0",
+          "stroke_width": 2,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          }
+         },
+         {
+          "entity": "sensor.udenfor_vvm_310_3x400v_outdoor_temperature",
+          "name": "Ude",
+          "float_precision": 1,
+          "color": "#12A594",
+          "yaxis_id": "y1",
+          "stroke_width": 2,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          }
+         }
+        ],
+        "apex_config": {
+         "chart": {
+          "fontFamily": "inherit",
+          "toolbar": {
+           "show": false
+          },
+          "zoom": {
+           "enabled": false
+          },
+          "height": 280
+         },
+         "grid": {
+          "borderColor": "rgba(127,127,127,0.15)",
+          "strokeDashArray": 3,
+          "padding": {
+           "left": 8,
+           "right": 8
+          }
+         },
+         "legend": {
+          "show": true,
+          "position": "top",
+          "horizontalAlign": "left",
+          "fontSize": "12px"
+         },
+         "tooltip": {
+          "shared": true,
+          "intersect": false,
+          "followCursor": false,
+          "custom": "EVAL:({series, seriesIndex, dataPointIndex, w}) => {\n  const M = [{\"n\": \"Fremløb\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Retur\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Rum\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Ude\", \"u\": \"°C\", \"d\": 1}], g = w.globals, D = [\"søn\", \"man\", \"tir\", \"ons\", \"tor\", \"fre\", \"lør\"], MO = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];\n  const x0 = g.seriesX[seriesIndex][dataPointIndex], d = new Date(x0), p = n => String(n).padStart(2, '0');\n  const day = D[d.getDay()] + ' ' + d.getDate() + '. ' + MO[d.getMonth()], hm = p(d.getHours()) + ':' + p(d.getMinutes());\n  const title = 'h' === 'd' ? day : ('h' === 'dh' ? day + ' ' + hm : D[d.getDay()] + ' ' + hm);\n  let rows = '';\n  for (let i = 0; i < g.seriesX.length; i++) {\n    const m = M[i]; if (!m || m.skip || (g.collapsedSeriesIndices || []).includes(i)) continue;\n    const xs = g.seriesX[i], ys = g.series[i]; if (!xs || !xs.length) continue;\n    let k = -1, best = 1e18;\n    for (let j = 0; j < xs.length; j++) { const dd = Math.abs(xs[j] - x0); if (dd < best) { best = dd; k = j; } }\n    const tol = xs.length > 1 ? Math.max(...[1, 2, 3].map(q => Math.abs(xs[Math.min(q, xs.length - 1)] - xs[q - 1] || 0))) * 1.6 : 1e13;\n    const v = ys[k]; if (k < 0 || best > Math.max(tol, 60000) || v === null || v === undefined || isNaN(v)) continue;\n    const txt = Number(v).toFixed(m.d).replace('.', ',').replace('-', '\\u2212') + (m.u ? '\\u00a0' + m.u : '');\n    const col = (g.colors && g.colors[i]) || '#888';\n    rows += '<div class=\"apexcharts-tooltip-series-group apexcharts-active\" style=\"order:1;display:flex\"><span class=\"apexcharts-tooltip-marker\" style=\"background-color:' + col + '\"></span><div class=\"apexcharts-tooltip-text\"><div class=\"apexcharts-tooltip-y-group\"><span class=\"apexcharts-tooltip-text-y-label\">' + m.n + ': </span><span class=\"apexcharts-tooltip-text-y-value\">' + txt + '</span></div></div></div>';\n  }\n  return '<div class=\"apexcharts-tooltip-title\" style=\"font-family:inherit;font-size:12px\">' + title + '</div>' + rows;\n}"
+         },
+         "dataLabels": {
+          "enabled": false
+         },
+         "xaxis": {
+          "labels": {
+           "datetimeUTC": false
+          }
+         }
+        },
+        "grid_options": {
+         "columns": "full"
+        }
+       },
+       "grid_options": {
+        "columns": "full"
+       }
       },
       {
        "type": "conditional",
@@ -2818,6 +3213,338 @@
            },
            "tickAmount": 4
           }
+         }
+        ],
+        "grid_options": {
+         "columns": "full"
+        }
+       },
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "conditional",
+       "conditions": [
+        {
+         "condition": "screen",
+         "media_query": "(min-width: 601px)"
+        }
+       ],
+       "card": {
+        "type": "custom:apexcharts-card",
+        "graph_span": "48h",
+        "header": {
+         "show": true,
+         "title": "Mål fra HA (fuld) vs. NIBE (stiplet) 48 t",
+         "show_states": false,
+         "colorize_states": true
+        },
+        "apex_config": {
+         "chart": {
+          "fontFamily": "inherit",
+          "toolbar": {
+           "show": false
+          },
+          "zoom": {
+           "enabled": false
+          },
+          "height": 280
+         },
+         "grid": {
+          "borderColor": "rgba(127,127,127,0.15)",
+          "strokeDashArray": 3,
+          "padding": {
+           "left": 8,
+           "right": 8
+          }
+         },
+         "legend": {
+          "show": true,
+          "position": "top",
+          "horizontalAlign": "left",
+          "fontSize": "12px"
+         },
+         "tooltip": {
+          "shared": true,
+          "intersect": false,
+          "followCursor": false,
+          "custom": "EVAL:({series, seriesIndex, dataPointIndex, w}) => {\n  const M = [{\"n\": \"Mål rum dag\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"NIBE dag\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Mål vand\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"NIBE vand\", \"u\": \"°C\", \"d\": 1}], g = w.globals, D = [\"søn\", \"man\", \"tir\", \"ons\", \"tor\", \"fre\", \"lør\"], MO = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];\n  const x0 = g.seriesX[seriesIndex][dataPointIndex], d = new Date(x0), p = n => String(n).padStart(2, '0');\n  const day = D[d.getDay()] + ' ' + d.getDate() + '. ' + MO[d.getMonth()], hm = p(d.getHours()) + ':' + p(d.getMinutes());\n  const title = 'h' === 'd' ? day : ('h' === 'dh' ? day + ' ' + hm : D[d.getDay()] + ' ' + hm);\n  let rows = '';\n  for (let i = 0; i < g.seriesX.length; i++) {\n    const m = M[i]; if (!m || m.skip || (g.collapsedSeriesIndices || []).includes(i)) continue;\n    const xs = g.seriesX[i], ys = g.series[i]; if (!xs || !xs.length) continue;\n    let k = -1, best = 1e18;\n    for (let j = 0; j < xs.length; j++) { const dd = Math.abs(xs[j] - x0); if (dd < best) { best = dd; k = j; } }\n    const tol = xs.length > 1 ? Math.max(...[1, 2, 3].map(q => Math.abs(xs[Math.min(q, xs.length - 1)] - xs[q - 1] || 0))) * 1.6 : 1e13;\n    const v = ys[k]; if (k < 0 || best > Math.max(tol, 60000) || v === null || v === undefined || isNaN(v)) continue;\n    const txt = Number(v).toFixed(m.d).replace('.', ',').replace('-', '\\u2212') + (m.u ? '\\u00a0' + m.u : '');\n    const col = (g.colors && g.colors[i]) || '#888';\n    rows += '<div class=\"apexcharts-tooltip-series-group apexcharts-active\" style=\"order:1;display:flex\"><span class=\"apexcharts-tooltip-marker\" style=\"background-color:' + col + '\"></span><div class=\"apexcharts-tooltip-text\"><div class=\"apexcharts-tooltip-y-group\"><span class=\"apexcharts-tooltip-text-y-label\">' + m.n + ': </span><span class=\"apexcharts-tooltip-text-y-value\">' + txt + '</span></div></div></div>';\n  }\n  return '<div class=\"apexcharts-tooltip-title\" style=\"font-family:inherit;font-size:12px\">' + title + '</div>' + rows;\n}"
+         },
+         "dataLabels": {
+          "enabled": false
+         },
+         "stroke": {
+          "dashArray": [
+           0,
+           5,
+           0,
+           5
+          ]
+         },
+         "xaxis": {
+          "labels": {
+           "datetimeUTC": false
+          }
+         }
+        },
+        "series": [
+         {
+          "entity": "sensor.vp_mal_rum_dag",
+          "name": "Mål rum dag",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "color": "#f97316",
+          "curve": "stepline",
+          "yaxis_id": "r",
+          "stroke_width": 2
+         },
+         {
+          "entity": "sensor.vp_mal_varmt_vand",
+          "name": "Mål vand",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "yaxis_id": "v",
+          "color": "#C9A8EC",
+          "curve": "stepline",
+          "stroke_width": 2
+         },
+         {
+          "entity": "number.udenfor_vvm_310_3x400v_stop_temp_normal",
+          "name": "NIBE vand",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "yaxis_id": "v",
+          "color": "#C9A8EC",
+          "curve": "stepline",
+          "stroke_width": 2
+         }
+        ],
+        "yaxis": [
+         {
+          "id": "r",
+          "decimals": 1,
+          "apex_config": {
+           "title": {
+            "text": "Rum °C",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : Number(v).toFixed(1).replace('.', ',').replace('-', '−').padStart(6, ' ')"
+           },
+           "tickAmount": 4
+          }
+         },
+         {
+          "id": "v",
+          "opposite": true,
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "Vand °C",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           },
+           "tickAmount": 4
+          }
+         },
+         {
+          "id": "p",
+          "show": false,
+          "min": 0
+         }
+        ],
+        "grid_options": {
+         "columns": "full"
+        }
+       },
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "conditional",
+       "conditions": [
+        {
+         "condition": "screen",
+         "media_query": "(max-width: 600px)"
+        }
+       ],
+       "card": {
+        "type": "custom:apexcharts-card",
+        "graph_span": "24h",
+        "header": {
+         "show": true,
+         "title": "Mål fra HA (fuld) vs. NIBE (stiplet) 24 t",
+         "show_states": false,
+         "colorize_states": true
+        },
+        "apex_config": {
+         "chart": {
+          "fontFamily": "inherit",
+          "toolbar": {
+           "show": false
+          },
+          "zoom": {
+           "enabled": false
+          },
+          "height": 280
+         },
+         "grid": {
+          "borderColor": "rgba(127,127,127,0.15)",
+          "strokeDashArray": 3,
+          "padding": {
+           "left": 8,
+           "right": 8
+          }
+         },
+         "legend": {
+          "show": true,
+          "position": "top",
+          "horizontalAlign": "left",
+          "fontSize": "12px"
+         },
+         "tooltip": {
+          "shared": true,
+          "intersect": false,
+          "followCursor": false,
+          "custom": "EVAL:({series, seriesIndex, dataPointIndex, w}) => {\n  const M = [{\"n\": \"Mål rum dag\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"NIBE dag\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"Mål vand\", \"u\": \"°C\", \"d\": 1}, {\"n\": \"NIBE vand\", \"u\": \"°C\", \"d\": 1}], g = w.globals, D = [\"søn\", \"man\", \"tir\", \"ons\", \"tor\", \"fre\", \"lør\"], MO = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];\n  const x0 = g.seriesX[seriesIndex][dataPointIndex], d = new Date(x0), p = n => String(n).padStart(2, '0');\n  const day = D[d.getDay()] + ' ' + d.getDate() + '. ' + MO[d.getMonth()], hm = p(d.getHours()) + ':' + p(d.getMinutes());\n  const title = 'h' === 'd' ? day : ('h' === 'dh' ? day + ' ' + hm : D[d.getDay()] + ' ' + hm);\n  let rows = '';\n  for (let i = 0; i < g.seriesX.length; i++) {\n    const m = M[i]; if (!m || m.skip || (g.collapsedSeriesIndices || []).includes(i)) continue;\n    const xs = g.seriesX[i], ys = g.series[i]; if (!xs || !xs.length) continue;\n    let k = -1, best = 1e18;\n    for (let j = 0; j < xs.length; j++) { const dd = Math.abs(xs[j] - x0); if (dd < best) { best = dd; k = j; } }\n    const tol = xs.length > 1 ? Math.max(...[1, 2, 3].map(q => Math.abs(xs[Math.min(q, xs.length - 1)] - xs[q - 1] || 0))) * 1.6 : 1e13;\n    const v = ys[k]; if (k < 0 || best > Math.max(tol, 60000) || v === null || v === undefined || isNaN(v)) continue;\n    const txt = Number(v).toFixed(m.d).replace('.', ',').replace('-', '\\u2212') + (m.u ? '\\u00a0' + m.u : '');\n    const col = (g.colors && g.colors[i]) || '#888';\n    rows += '<div class=\"apexcharts-tooltip-series-group apexcharts-active\" style=\"order:1;display:flex\"><span class=\"apexcharts-tooltip-marker\" style=\"background-color:' + col + '\"></span><div class=\"apexcharts-tooltip-text\"><div class=\"apexcharts-tooltip-y-group\"><span class=\"apexcharts-tooltip-text-y-label\">' + m.n + ': </span><span class=\"apexcharts-tooltip-text-y-value\">' + txt + '</span></div></div></div>';\n  }\n  return '<div class=\"apexcharts-tooltip-title\" style=\"font-family:inherit;font-size:12px\">' + title + '</div>' + rows;\n}"
+         },
+         "dataLabels": {
+          "enabled": false
+         },
+         "stroke": {
+          "dashArray": [
+           0,
+           5,
+           0,
+           5
+          ]
+         },
+         "xaxis": {
+          "labels": {
+           "datetimeUTC": false
+          }
+         }
+        },
+        "series": [
+         {
+          "entity": "sensor.vp_mal_rum_dag",
+          "name": "Mål rum dag",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "color": "#f97316",
+          "curve": "stepline",
+          "yaxis_id": "r",
+          "stroke_width": 2
+         },
+         {
+          "entity": "sensor.vp_mal_varmt_vand",
+          "name": "Mål vand",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "yaxis_id": "v",
+          "color": "#C9A8EC",
+          "curve": "stepline",
+          "stroke_width": 2
+         },
+         {
+          "entity": "number.udenfor_vvm_310_3x400v_stop_temp_normal",
+          "name": "NIBE vand",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "yaxis_id": "v",
+          "color": "#C9A8EC",
+          "curve": "stepline",
+          "stroke_width": 2
+         }
+        ],
+        "yaxis": [
+         {
+          "id": "r",
+          "decimals": 1,
+          "apex_config": {
+           "title": {
+            "text": "Rum °C",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : Number(v).toFixed(1).replace('.', ',').replace('-', '−').padStart(6, ' ')"
+           },
+           "tickAmount": 4
+          }
+         },
+         {
+          "id": "v",
+          "opposite": true,
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "Vand °C",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           },
+           "tickAmount": 4
+          }
+         },
+         {
+          "id": "p",
+          "show": false,
+          "min": 0
          }
         ],
         "grid_options": {
@@ -5865,6 +6592,300 @@
        "type": "tile",
        "entity": "sensor.vp_kompressorstarter_i_dag",
        "name": "Starter i dag"
+      }
+     ],
+     "column_span": 2
+    },
+    {
+     "type": "grid",
+     "cards": [
+      {
+       "type": "heading",
+       "heading": "Hydraulik over tid",
+       "heading_style": "title",
+       "icon": "mdi:chart-line"
+      },
+      {
+       "type": "conditional",
+       "conditions": [
+        {
+         "condition": "screen",
+         "media_query": "(min-width: 601px)"
+        }
+       ],
+       "card": {
+        "type": "custom:apexcharts-card",
+        "graph_span": "48h",
+        "header": {
+         "show": true,
+         "title": "ΔT og udedelens pumpe 48 t",
+         "show_states": false,
+         "colorize_states": true
+        },
+        "apex_config": {
+         "chart": {
+          "fontFamily": "inherit",
+          "toolbar": {
+           "show": false
+          },
+          "zoom": {
+           "enabled": false
+          },
+          "height": 280
+         },
+         "grid": {
+          "borderColor": "rgba(127,127,127,0.15)",
+          "strokeDashArray": 3,
+          "padding": {
+           "left": 8,
+           "right": 8
+          }
+         },
+         "legend": {
+          "show": true,
+          "position": "top",
+          "horizontalAlign": "left",
+          "fontSize": "12px"
+         },
+         "tooltip": {
+          "shared": true,
+          "intersect": false,
+          "followCursor": false,
+          "custom": "EVAL:({series, seriesIndex, dataPointIndex, w}) => {\n  const M = [{\"n\": \"ΔT K\", \"u\": \"K\", \"d\": 1}, {\"n\": \"Pumpe %\", \"u\": \"%\", \"d\": 1}], g = w.globals, D = [\"søn\", \"man\", \"tir\", \"ons\", \"tor\", \"fre\", \"lør\"], MO = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];\n  const x0 = g.seriesX[seriesIndex][dataPointIndex], d = new Date(x0), p = n => String(n).padStart(2, '0');\n  const day = D[d.getDay()] + ' ' + d.getDate() + '. ' + MO[d.getMonth()], hm = p(d.getHours()) + ':' + p(d.getMinutes());\n  const title = 'h' === 'd' ? day : ('h' === 'dh' ? day + ' ' + hm : D[d.getDay()] + ' ' + hm);\n  let rows = '';\n  for (let i = 0; i < g.seriesX.length; i++) {\n    const m = M[i]; if (!m || m.skip || (g.collapsedSeriesIndices || []).includes(i)) continue;\n    const xs = g.seriesX[i], ys = g.series[i]; if (!xs || !xs.length) continue;\n    let k = -1, best = 1e18;\n    for (let j = 0; j < xs.length; j++) { const dd = Math.abs(xs[j] - x0); if (dd < best) { best = dd; k = j; } }\n    const tol = xs.length > 1 ? Math.max(...[1, 2, 3].map(q => Math.abs(xs[Math.min(q, xs.length - 1)] - xs[q - 1] || 0))) * 1.6 : 1e13;\n    const v = ys[k]; if (k < 0 || best > Math.max(tol, 60000) || v === null || v === undefined || isNaN(v)) continue;\n    const txt = Number(v).toFixed(m.d).replace('.', ',').replace('-', '\\u2212') + (m.u ? '\\u00a0' + m.u : '');\n    const col = (g.colors && g.colors[i]) || '#888';\n    rows += '<div class=\"apexcharts-tooltip-series-group apexcharts-active\" style=\"order:1;display:flex\"><span class=\"apexcharts-tooltip-marker\" style=\"background-color:' + col + '\"></span><div class=\"apexcharts-tooltip-text\"><div class=\"apexcharts-tooltip-y-group\"><span class=\"apexcharts-tooltip-text-y-label\">' + m.n + ': </span><span class=\"apexcharts-tooltip-text-y-value\">' + txt + '</span></div></div></div>';\n  }\n  return '<div class=\"apexcharts-tooltip-title\" style=\"font-family:inherit;font-size:12px\">' + title + '</div>' + rows;\n}"
+         },
+         "dataLabels": {
+          "enabled": false
+         },
+         "annotations": {
+          "yaxis": [
+           {
+            "y": 5,
+            "borderColor": "#16a34a",
+            "label": {
+             "text": "Mål 5 K"
+            }
+           }
+          ]
+         },
+         "xaxis": {
+          "labels": {
+           "datetimeUTC": false
+          }
+         }
+        },
+        "series": [
+         {
+          "entity": "sensor.vp_delta_t",
+          "name": "ΔT K",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "yaxis_id": "k",
+          "color": "#E5484D",
+          "stroke_width": 2
+         }
+        ],
+        "yaxis": [
+         {
+          "id": "k",
+          "decimals": 1,
+          "min": 0,
+          "apex_config": {
+           "title": {
+            "text": "K",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "annotations": {},
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : Number(v).toFixed(1).replace('.', ',').replace('-', '−').padStart(6, ' ')"
+           },
+           "tickAmount": 4
+          }
+         },
+         {
+          "id": "p",
+          "opposite": true,
+          "min": 0,
+          "max": 100,
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "%",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           },
+           "tickAmount": 4
+          }
+         }
+        ],
+        "grid_options": {
+         "columns": "full"
+        }
+       },
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "conditional",
+       "conditions": [
+        {
+         "condition": "screen",
+         "media_query": "(max-width: 600px)"
+        }
+       ],
+       "card": {
+        "type": "custom:apexcharts-card",
+        "graph_span": "24h",
+        "header": {
+         "show": true,
+         "title": "ΔT og udedelens pumpe 24 t",
+         "show_states": false,
+         "colorize_states": true
+        },
+        "apex_config": {
+         "chart": {
+          "fontFamily": "inherit",
+          "toolbar": {
+           "show": false
+          },
+          "zoom": {
+           "enabled": false
+          },
+          "height": 280
+         },
+         "grid": {
+          "borderColor": "rgba(127,127,127,0.15)",
+          "strokeDashArray": 3,
+          "padding": {
+           "left": 8,
+           "right": 8
+          }
+         },
+         "legend": {
+          "show": true,
+          "position": "top",
+          "horizontalAlign": "left",
+          "fontSize": "12px"
+         },
+         "tooltip": {
+          "shared": true,
+          "intersect": false,
+          "followCursor": false,
+          "custom": "EVAL:({series, seriesIndex, dataPointIndex, w}) => {\n  const M = [{\"n\": \"ΔT K\", \"u\": \"K\", \"d\": 1}, {\"n\": \"Pumpe %\", \"u\": \"%\", \"d\": 1}], g = w.globals, D = [\"søn\", \"man\", \"tir\", \"ons\", \"tor\", \"fre\", \"lør\"], MO = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];\n  const x0 = g.seriesX[seriesIndex][dataPointIndex], d = new Date(x0), p = n => String(n).padStart(2, '0');\n  const day = D[d.getDay()] + ' ' + d.getDate() + '. ' + MO[d.getMonth()], hm = p(d.getHours()) + ':' + p(d.getMinutes());\n  const title = 'h' === 'd' ? day : ('h' === 'dh' ? day + ' ' + hm : D[d.getDay()] + ' ' + hm);\n  let rows = '';\n  for (let i = 0; i < g.seriesX.length; i++) {\n    const m = M[i]; if (!m || m.skip || (g.collapsedSeriesIndices || []).includes(i)) continue;\n    const xs = g.seriesX[i], ys = g.series[i]; if (!xs || !xs.length) continue;\n    let k = -1, best = 1e18;\n    for (let j = 0; j < xs.length; j++) { const dd = Math.abs(xs[j] - x0); if (dd < best) { best = dd; k = j; } }\n    const tol = xs.length > 1 ? Math.max(...[1, 2, 3].map(q => Math.abs(xs[Math.min(q, xs.length - 1)] - xs[q - 1] || 0))) * 1.6 : 1e13;\n    const v = ys[k]; if (k < 0 || best > Math.max(tol, 60000) || v === null || v === undefined || isNaN(v)) continue;\n    const txt = Number(v).toFixed(m.d).replace('.', ',').replace('-', '\\u2212') + (m.u ? '\\u00a0' + m.u : '');\n    const col = (g.colors && g.colors[i]) || '#888';\n    rows += '<div class=\"apexcharts-tooltip-series-group apexcharts-active\" style=\"order:1;display:flex\"><span class=\"apexcharts-tooltip-marker\" style=\"background-color:' + col + '\"></span><div class=\"apexcharts-tooltip-text\"><div class=\"apexcharts-tooltip-y-group\"><span class=\"apexcharts-tooltip-text-y-label\">' + m.n + ': </span><span class=\"apexcharts-tooltip-text-y-value\">' + txt + '</span></div></div></div>';\n  }\n  return '<div class=\"apexcharts-tooltip-title\" style=\"font-family:inherit;font-size:12px\">' + title + '</div>' + rows;\n}"
+         },
+         "dataLabels": {
+          "enabled": false
+         },
+         "annotations": {
+          "yaxis": [
+           {
+            "y": 5,
+            "borderColor": "#16a34a",
+            "label": {
+             "text": "Mål 5 K"
+            }
+           }
+          ]
+         },
+         "xaxis": {
+          "labels": {
+           "datetimeUTC": false
+          }
+         }
+        },
+        "series": [
+         {
+          "entity": "sensor.vp_delta_t",
+          "name": "ΔT K",
+          "float_precision": 1,
+          "group_by": {
+           "func": "avg",
+           "duration": "5min"
+          },
+          "yaxis_id": "k",
+          "color": "#E5484D",
+          "stroke_width": 2
+         }
+        ],
+        "yaxis": [
+         {
+          "id": "k",
+          "decimals": 1,
+          "min": 0,
+          "apex_config": {
+           "title": {
+            "text": "K",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "annotations": {},
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : Number(v).toFixed(1).replace('.', ',').replace('-', '−').padStart(6, ' ')"
+           },
+           "tickAmount": 4
+          }
+         },
+         {
+          "id": "p",
+          "opposite": true,
+          "min": 0,
+          "max": 100,
+          "decimals": 0,
+          "apex_config": {
+           "title": {
+            "text": "%",
+            "offsetX": 0,
+            "style": {
+             "fontWeight": 500,
+             "fontSize": "11px"
+            }
+           },
+           "labels": {
+            "style": {
+             "fontSize": "11px"
+            },
+            "offsetX": 0,
+            "formatter": "EVAL:(v) => (v === null || v === undefined || isNaN(v)) ? '' : (Number(v).toFixed(0).replace('-', '−').padStart(5, ' ') + ' ')"
+           },
+           "tickAmount": 4
+          }
+         }
+        ],
+        "grid_options": {
+         "columns": "full"
+        }
+       },
+       "grid_options": {
+        "columns": "full"
+       }
       }
      ],
      "column_span": 2
