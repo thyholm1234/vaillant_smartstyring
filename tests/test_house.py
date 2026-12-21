@@ -122,6 +122,23 @@ class TankTests(unittest.TestCase):
         self.assertGreater(mins, 3.0)
         self.assertGreater(t.confidence(), 0.5)
 
+    def test_learns_with_frequent_updates(self):
+        """Koordinatoren kalder ofte flere gange i minuttet; tætte kald må ikke nulstille målingerne."""
+        k, rate, kwh_k = 0.012, 9.0, 0.5
+        t = LR.TankLearner()
+        ts, T = 0.0, 50.0
+        for m in range(48 * 60):
+            heating = (m % 600) < 40 and T < 54
+            T += (rate if heating else 0.0) / 60 - k * (T - 18) / 60
+            for sub in range(6):                       # 6 kald pr. minut (hvert 10. s)
+                ts += 10
+                t.observe(ts, round(T * 2) / 2, heating, (kwh_k * rate) if heating else 0.0)
+        self.assertGreater(t.n_idle, 10)
+        self.assertGreater(t.n_cyc, 1)
+        self.assertGreater(t.confidence(), 0.5)
+        self.assertAlmostEqual(t.k(0.4), 0.012, delta=0.003)
+        self.assertAlmostEqual(t.kwh_per_k(0.65, 8.5, 0.4), 0.5, delta=0.12)
+
     def test_prior_without_data(self):
         t = LR.TankLearner()
         self.assertAlmostEqual(t.loss(0.4, 48.0), 0.4, places=2)

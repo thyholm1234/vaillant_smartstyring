@@ -308,7 +308,14 @@ class TankLearner:
     WINDOW_S = 2700         # hvilemåling over mindst 45 min (følerens opløsning er 0,5 K)
 
     def observe(self, ts: float, temp: float | None, heating: bool, power_kw: float | None, draw: bool = False) -> None:
-        prev, self._prev = self._prev, ((ts, temp) if temp is not None else None)
+        prev = self._prev
+        if prev is not None and temp is not None and 0 <= ts - prev[0] < 20:
+            # Koordinatoren opdaterer ved hver tilstandsændring (flere gange i minuttet). For tætte
+            # kald springes over, så igangværende opvarmning og hvilemåling ikke nulstilles.
+            if heating and self._cur is not None:
+                self._cur[1] = max(self._cur[1], temp)
+            return
+        self._prev = (ts, temp) if temp is not None else None
         if prev is None or temp is None:
             self._anchor = None
             self._cur = None
