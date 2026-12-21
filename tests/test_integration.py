@@ -496,3 +496,16 @@ async def test_set_legionella_done(hass, setup, mqtt_mock):
     coord = hass.data[DOMAIN][setup.entry_id]
     assert dt_util.as_local(coord.leg_last).strftime("%Y-%m-%d %H:%M") == "2026-12-21 03:19"
     assert hass.states.get("sensor.vp_legionella_sidst").state.startswith("2026-12-21")
+
+
+async def test_vaillant_does_not_mirror_old_helpers(hass, setup, mqtt_mock):
+    """Vaillant: gamle input_boolean.vp_* påvirker ikke integrationen (fx under fravær)."""
+    coord = hass.data[DOMAIN][setup.entry_id]
+    coord.sw["ude"] = True
+    hass.states.async_set("input_boolean.vp_ude", "on")
+    await hass.async_block_till_done()
+    hass.states.async_set("input_boolean.vp_ude", "off")
+    await hass.async_block_till_done()
+    assert coord.sw["ude"]
+    await coord.async_refresh()
+    assert hass.states.get("input_boolean.vp_ude").state == "off"

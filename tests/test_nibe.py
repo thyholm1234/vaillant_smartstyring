@@ -268,6 +268,14 @@ async def test_import_from_old_nibe_helpers_and_mirror(hass):
     assert coord.sw["natsaenkning"] and not coord.sw["smart_prisstyring"]
     assert coord.texts["uge_mandag"] == "06:00-21:00"
     assert coord.scop_start == {"yh": 45249 - 9269, "eh": 9269, "yw": 0.0, "ew": 0.0}
+    # opstart/gendannelse (ingen tidligere tilstand) overtages ikke
+    hass.states.async_remove("input_boolean.vp_ude")
+    await hass.async_block_till_done()
+    s("input_boolean.vp_ude", "on")
+    await hass.async_block_till_done()
+    assert not coord.sw["ude"]
+    s("input_boolean.vp_ude", "off")
+    await hass.async_block_till_done()
     # spejling: kortets input_boolean → integrationens kontakt
     s("input_boolean.vp_ude", "on")
     await hass.async_block_till_done()

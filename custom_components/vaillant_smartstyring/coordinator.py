@@ -235,8 +235,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if k in sv.get("windows", {}):
                 w.load(sv["windows"][k])
         self._unsubs.append(async_track_state_change_event(self.hass, self.watched(), self._changed))
-        self._unsubs.append(async_track_state_change_event(
-            self.hass, [f"input_boolean.vp_{k}" for k in MIRROR_KEYS], self._mirror_in))
+        if self.nibe:          # kun NIBE: dér peger hydraulik-kortet stadig på de gamle hjælpere
+            self._unsubs.append(async_track_state_change_event(
+                self.hass, [f"input_boolean.vp_{k}" for k in MIRROR_KEYS], self._mirror_in))
         if self.do_poll:
             for every, lst in ((1, POLL_FAST), (5, POLL_MID), (15, POLL_SLOW), (60, POLL_TIMERS)):
                 self._unsubs.append(async_track_time_interval(
@@ -265,9 +266,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def _mirror_in(self, event: Event) -> None:
         """En spejlet input_boolean blev ændret (fx fra et kort): overtag værdien."""
-        new = event.data.get("new_state")
+        new, old = event.data.get("new_state"), event.data.get("old_state")
         key = event.data.get("entity_id", "").removeprefix("input_boolean.vp_")
-        if new is None or new.state not in ("on", "off") or key not in self.sw:
+        # old_state None = hjælperen oprettes/gendannes (fx ved opstart): integrationens værdi vinder
+        if new is None or old is None or new.state not in ("on", "off") or key not in self.sw:
             return
         val = new.state == "on"
         if self.sw[key] != val:
@@ -275,7 +277,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass.async_create_task(self.async_refresh())
 
     async def _mirror_out(self) -> None:
-        """Integrationens kontakter → spejlede input_boolean-hjælpere."""
+        """Integrationens kontakter → spejlede input_boolean-hjælpere (kun NIBE)."""
+        if not self.nibe:
+            return
         for key in MIRROR_KEYS:
             eid = f"input_boolean.vp_{key}"
             st = self.hass.states.get(eid)
