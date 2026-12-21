@@ -372,3 +372,43 @@ async def test_restore_waits_for_myuplink(hass, nibe_setup):
         assert coord.p["basis_forskydning"] == 1.0         # ikke spejlet fra −10
         assert coord._nibe_active
         assert (f"number.{D}_offset", 1) in calls[-4:] or any(c == (f"number.{D}_offset", 1) for c in calls)
+
+
+async def test_legionella_runs_in_shadow_mode(hass, nibe_setup):
+    """NIBE: legionella kører også med prisstyringen slukket: Normal 60/55 under kørslen, bagefter tilbage."""
+    _e, coord, calls = nibe_setup
+    await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
+    await hass.async_block_till_done()
+    hass.states.async_set(f"select.{D}_hot_water_demand", "Economy", {"options": ["Economy", "Normal", "Lux"]})
+    for k, v in (("offset", "1"), ("stop_temp_normal", "50"), ("start_temp_normal", "43")):
+        hass.states.async_set(f"number.{D}_{k}", v)
+    coord._nibe_active, coord._sent = False, {}
+    coord.sw["legionella"] = True
+    real_sleep = asyncio.sleep
+
+    async def tick(*_a, **_k):
+        await real_sleep(0.001)
+    with patch("custom_components.vaillant_smartstyring.coordinator.asyncio.sleep", tick):
+        now = dt_util.now()
+        coord._legionella_start(now - timedelta(minutes=1), "fra", now)
+        assert coord._charging
+        await coord.async_refresh()
+        for _ in range(20):
+            await real_sleep(0.005)
+        assert hass.states.get(f"number.{D}_stop_temp_normal").state == "60.0"
+        assert hass.states.get(f"number.{D}_start_temp_normal").state == "55.0"       # NIBEs grænse
+        assert hass.states.get(f"select.{D}_hot_water_demand").state == "Normal"
+        assert hass.states.get(f"number.{D}_offset").state in ("1", "1.0")          # rummet urørt
+        hass.states.async_set(f"sensor.{D}_hot_water_top_bt7", "60")               # 60 °C nået
+        for _ in range(200):
+            await real_sleep(0.005)
+            if not coord._charging:
+                break
+        assert not coord._charging and coord.leg_last is not None
+        for _ in range(3):
+            coord._sent = {k: (v, t - 400) for k, (v, t) in coord._sent.items()}
+            await coord.async_refresh()
+    assert hass.states.get(f"number.{D}_stop_temp_normal").state == "50.0"
+    assert hass.states.get(f"number.{D}_start_temp_normal").state == "43.0"
+    assert hass.states.get(f"select.{D}_hot_water_demand").state == "Economy"
+    assert not coord._nibe_active

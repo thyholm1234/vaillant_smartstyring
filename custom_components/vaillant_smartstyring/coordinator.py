@@ -996,7 +996,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.p, enabled=self.sw["legionella"])
 
     def _legionella_start(self, plan: datetime | None, state: str, now: datetime) -> None:
-        if (self._charging or not (self.sw["legionella"] and self.sw["vand_plan"]) or state not in logic.LEVELS
+        # NIBE: legionella er uafhængig af prisstyringen og kører også i skyggedrift ('fra') og uden vandplan
+        allowed = state in logic.LEVELS or (self.nibe and state == "fra")
+        if (self._charging or not (self.sw["legionella"] and (self.sw["vand_plan"] or self.nibe)) or not allowed
                 or plan is None or not (plan <= now < plan + timedelta(minutes=15))):
             return
         if self.leg_attempt and (now - self.leg_attempt) <= timedelta(hours=20):
@@ -1588,6 +1590,16 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hass, p, ids, now = self.hass, self.p, self.ids, dt_util.now()
         cur_off = _num(hass, ids["offset"])
         cur_stop, cur_start = _num(hass, ids["stop_normal"]), _num(hass, ids["start_normal"])
+        locked = self.lock_until is not None and self.lock_until > now
+        if self._state == "fra" and locked and self._charging:
+            # legionella i skyggedrift: kun varmt vand (niveau Normal, start lige under stop); rummet røres ikke
+            if not self._nibe_active:
+                dem = hass.states.get(ids["demand"])
+                self._nibe_prev_demand = dem.state if (dem and dem.state not in ("unknown", "unavailable")) else None
+                self._nibe_active = True
+                await self._save()
+            await self._nibe_write(None, *nibe.water_setpoints(self.lock_target, 1), "Normal")
+            return
         if self._state == "fra":
             if self._nibe_active:            # slukket: tilbage til basis (og NIBEs eget niveau), til det er sket
                 stop, start = nibe.water_setpoints(p["varmt_vand_basis"], p["vand_hysterese"])
@@ -1621,7 +1633,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.veto_until and self.veto_until > now and self._state in logic.LEVELS:
             t = p["veto_temp"]
         off = nibe.to_offset(t, p["rum_dag_basis"], p["basis_forskydning"], p["k_pr_trin"])
-        locked = (self.lock_until is not None and self.lock_until > now) or (
+        if locked and self._charging:        # opladning/legionella: mindst låsemålet (også uden vandplan)
+            water = max(water, self.lock_target)
+        locked = locked or (
             self._force_until is not None and self._force_until > now)
         if self.away["active"] and self.away["hwc_off"] and not self._charging:
             stop, start = nibe.HWC_OFF
