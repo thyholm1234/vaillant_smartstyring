@@ -488,7 +488,8 @@ ARRIVAL_LO = -0.5                   # højst 0,5 K under basis ved hjemkomst
 
 def away_bounds(starts: list[datetime], bases: list[float], home_at: datetime, away_temp: float,
                 lo: float, hi: float, comfort: float,
-                reheat_window: timedelta | None = None) -> list[tuple[float, float, float]]:
+                reheat_window: timedelta | None = None,
+                arrival_drop: float = -ARRIVAL_LO) -> list[tuple[float, float, float]]:
     """(lo, hi, komfortvægt) pr. plantime under fravær. ``bases`` er timens basis (dag/nat).
 
     Før hjemkomst må rummet falde til fraværstemperaturen uden komfortstraf og ikke varmes over
@@ -497,6 +498,7 @@ def away_bounds(starts: list[datetime], bases: list[float], home_at: datetime, a
     det normale bånd.
     ``reheat_window``: før dette vindue op til ankomst må der ikke varmes over fraværstemperaturen
     (ingen lagring af billig varme i det tomme hus; gevinsten er få øre og under modellens usikkerhed).
+    ``arrival_drop``: hvor meget under basis huset må være ved ankomst (og de første timer efter).
     """
     out = []
     for t, base in zip(starts, bases):
@@ -507,7 +509,7 @@ def away_bounds(starts: list[datetime], bases: list[float], home_at: datetime, a
         elif end <= home_at - ARRIVAL_LEAD:
             out.append((floor, min(hi, 0.0), 0.0))               # tomt hus: aldrig over basis
         elif t < home_at + ARRIVAL_HOLD:
-            out.append((max(lo, ARRIVAL_LO), hi, comfort))
+            out.append((max(lo, -abs(arrival_drop), floor), hi, comfort))
         else:
             out.append((lo, hi, comfort))
     return out
@@ -551,7 +553,7 @@ class SavingHour:
 
 def away_savings(hours: list[SavingHour], *, away_temp: float, a: float, cap: float, qmax: float,
                  tank_temp: float, tank_target: float, tank_loss_kh: float, tank_kwh_k: float,
-                 tank_ambient: float = 18.0) -> dict | None:
+                 tank_ambient: float = 18.0, arrival_drop: float = 0.0) -> dict | None:
     """Skøn over hvad fravær sparer i forhold til normal drift over ``hours`` (inkl. genopvarmning til sidst).
 
     Rum (1-knude): ved fravær gives der ingen varme, mens huset køler af mod fraværstemperaturen
@@ -581,9 +583,9 @@ def away_savings(hours: list[SavingHour], *, away_temp: float, a: float, cap: fl
         heat_away += q
         away_el += q / max(h.cop, 1.0)
         away_kr += q / max(h.cop, 1.0) * h.price
-    # genopvarmning til basis: kapacitet × ΔT, fordelt over de sidste timer (højst qmax ud over behovet)
+    # genopvarmning til basis − ankomst-fald: kapacitet × ΔT, fordelt over de sidste timer (højst qmax ud over behovet)
     last = hours[-1]
-    dT = max(last.base - T, 0.0)
+    dT = max(last.base - max(arrival_drop, 0.0) - T, 0.0)
     reheat = cap * dT
     n = max(1, min(len(hours), int(-(-reheat // max(qmax - last.need, 0.5)))))
     tail = hours[-n:]

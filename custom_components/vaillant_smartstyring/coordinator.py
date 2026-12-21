@@ -31,7 +31,7 @@ from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
 AWAY_DEFAULT = {"active": False, "hwc_prev": None, "hwc_off": False, "water_done_for": None,
-                "reheat_notified_for": None}
+                "reheat_notified_for": None, "recover_until": None}
 
 
 def _num(hass: HomeAssistant, entity_id: str, default: float | None = None) -> float | None:
@@ -451,10 +451,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         bounds = None
         if away is not None:      # fravær: lav bund og ingen komfortstraf indtil hjemkomst (1-knude-planen)
             win = timedelta(hours=max(6.0, 2 * logic.reheat_hours(
-                p["rum_dag_basis"] - away[1], pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
+                p["rum_dag_basis"] - p["fravaer_ankomst_under"] - away[1], pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
                 min((logic.temp_at(temps, h.start) for h in hours), default=outside))))
             bounds = logic.away_bounds([h.start for h in hours], [p["rum_dag_basis"]] * len(hours),
-                                       away[0], away[1], pp["lo"], pp["hi"], pp["comfort"], reheat_window=win)
+                                       away[0], away[1], pp["lo"], pp["hi"], pp["comfort"], reheat_window=win,
+                                       arrival_drop=p["fravaer_ankomst_under"])
         x0 = (room - tin(now)) if room is not None else self._plan_x0
         rc = self.rc if (self.rc and self.rc.get("two") and room is not None and bounds is None) else None
         xm0 = x0
@@ -709,6 +710,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         away_info = None
         if state == "ude":
             t_dag, t_nat, away_info = self._away_targets(now, home_at, steps, plan_off, t_dag, t_nat, outside_now)
+        t_dag, t_nat = self._recover_cap(now, state, level, t_dag, t_nat)
         t_vand = logic.water_target(state, self.sw["vand_plan"], self.lock_until, self.lock_target, now, p)
         t_dag, t_nat, t_vand = self._gentle(state, t_dag, t_nat, t_vand, now)
         self._off_now = (t_dag - p["rum_dag_basis"]) if plan_off is not None else 0.0
@@ -900,9 +902,24 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _away_end(self) -> None:
         await self._hwc_restore()
         prev = self.away.get("hwc_prev")
-        self.away = dict(AWAY_DEFAULT, hwc_prev=prev)
+        # efter hjemkomst: hold ankomsttemperaturen til strømmen er billig (højst et døgn)
+        rec = (dt_util.now() + timedelta(hours=24)).isoformat() if self.p["fravaer_ankomst_under"] > 0 else None
+        self.away = dict(AWAY_DEFAULT, hwc_prev=prev, recover_until=rec)
         self.datetimes["hjemkomst"] = None        # ryd hjemkomsttid efter brug
         await self._save()
+
+    def _recover_cap(self, now: datetime, state: str, level: str, t_dag: float, t_nat: float) -> tuple[float, float]:
+        """Efter hjemkomst: hold ankomsttemperaturen (basis − fald), til prisniveauet er billigt (højst et døgn)."""
+        until = self.away.get("recover_until")
+        if not until or self.away["active"]:
+            return t_dag, t_nat
+        end = dt_util.parse_datetime(until)
+        if end is None or now >= end or level == "billig" or state not in logic.LEVELS:
+            if state != "ude":
+                self.away["recover_until"] = None
+            return t_dag, t_nat
+        cap = logic._half(self.p["rum_dag_basis"] - self.p["fravaer_ankomst_under"])
+        return min(t_dag, cap), min(t_nat, cap)
 
     def _away_targets(self, now: datetime, home_at: datetime | None, steps: list, plan_off: float | None,
                       t_dag: float, t_nat: float, outside: float | None) -> tuple[float, float, dict]:
@@ -930,20 +947,26 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     info["reheat_at"] = steps[j + 1].start
             return t_dag, t_nat, info
         pp = self._plan_params()
-        hrs = logic.reheat_hours(p["rum_dag_basis"] - fr, pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
+        arrive = p["rum_dag_basis"] - p["fravaer_ankomst_under"]
+        hrs = logic.reheat_hours(arrive - fr, pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
                                  outside if outside is not None else 0.0)
         info["reheat_at"] = home_at - logic.ARRIVAL_LEAD - timedelta(hours=hrs)
-        if now >= info["reheat_at"]:              # som planen: op på dagbasis (også om natten) til ankomst
-            t_dag = max(t_dag, logic._half(p["rum_dag_basis"]))
-            t_nat = max(t_nat, logic._half(p["rum_dag_basis"]))
+        if now >= info["reheat_at"]:              # som planen: op på ankomsttemperaturen (også om natten)
+            t_dag = max(t_dag, logic._half(arrive))
+            t_nat = max(t_nat, logic._half(arrive))
         return t_dag, t_nat, info
 
     async def _away_outputs(self, now: datetime, state: str, home_at: datetime | None, info: dict | None,
                             dhw_slots: list[logic.Slot], ebus_ok: bool) -> dict[str, Any]:
         """Status for fravær + brugsvand før hjemkomst (opladning og besked)."""
         p, a = self.p, self.away
-        out = {"away_status": "fra", "away": {"fravaerstemp": p["ude_min_rumtemp"]}}
+        out = {"away_status": "fra", "away": {"fravaerstemp": p["ude_min_rumtemp"],
+                                              "ankomst_temp": p["rum_dag_basis"] - p["fravaer_ankomst_under"]}}
         if not a["active"]:
+            if a.get("recover_until"):
+                cap = logic._half(p["rum_dag_basis"] - p["fravaer_ankomst_under"])
+                out["away_status"] = f"hjemme · holder {cap:g} °C til billig strøm"
+                out["away"]["holder_til"] = a["recover_until"]
             return out
         attrs = out["away"]
         attrs["hjemkomst"] = home_at.isoformat() if home_at else None
@@ -994,7 +1017,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Skønnet besparelse ved fravær: til hjemkomst, eller for 3 døgn som eksempel. Genberegnes pr. kvarter."""
         p = self.p
         key = (now.timestamp() // 900, home_at and home_at.timestamp(), p["ude_min_rumtemp"], p["rum_dag_basis"],
-               p["rum_nat_basis"], p["varmt_vand_basis"])
+               p["rum_nat_basis"], p["varmt_vand_basis"], p["fravaer_ankomst_under"])
         if getattr(self, "_sv_key", None) == key:
             return self._sv_val
         n = int(min(max((home_at - now).total_seconds() / 3600, 1), 21 * 24)) if home_at else 72
@@ -1028,7 +1051,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         res = logic.away_savings(
             hours, away_temp=p["ude_min_rumtemp"], a=pp["a"], cap=pp["cap"], qmax=pp["qmax"],
             tank_temp=_num(self.hass, self.e("hwcstoragetemp"), p["varmt_vand_basis"]) or p["varmt_vand_basis"],
-            tank_target=p["varmt_vand_basis"], tank_loss_kh=tp["vand_afkoling"], tank_kwh_k=tp["vand_kwh_pr_k"])
+            tank_target=p["varmt_vand_basis"], tank_loss_kh=tp["vand_afkoling"], tank_kwh_k=tp["vand_kwh_pr_k"],
+            arrival_drop=p["fravaer_ankomst_under"])
         out: dict[str, Any] = {}
         if res:
             out = {f"besparelse_{k}": v for k, v in res.items()}

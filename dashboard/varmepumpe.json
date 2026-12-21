@@ -1542,6 +1542,10 @@
            "name": "Fraværstemperatur"
           },
           {
+           "entity": "number.vp_fravaer_ankomst_under",
+           "name": "Ved hjemkomst under velkomst"
+          },
+          {
            "entity": "button.vp_jeg_er_hjemme",
            "name": "Jeg er hjemme"
           },
@@ -5339,6 +5343,10 @@
         {
          "entity": "number.vp_ude_min_rumtemp",
          "name": "Fraværstemperatur"
+        },
+        {
+         "entity": "number.vp_fravaer_ankomst_under",
+         "name": "Ved hjemkomst under velkomst"
         },
         {
          "entity": "button.vp_jeg_er_hjemme",

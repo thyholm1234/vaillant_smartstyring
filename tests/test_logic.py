@@ -176,6 +176,9 @@ class AwayTests(unittest.TestCase):
         bw = L.away_bounds(starts, [18.0] * 14, home, 15.0, -1.5, 3.0, 0.4, reheat_window=timedelta(hours=4))
         self.assertEqual(bw[4], (-3.0, -3.0, 0.0))          # 04–05 slutter ≤ 10 − 1 − 4: hold 15 °C
         self.assertEqual(bw[5], (-3.0, 0.0, 0.0))           # 05–06: i genopvarmningsvinduet
+        bd = L.away_bounds(starts, [18.0] * 14, home, 15.0, -1.5, 3.0, 0.4, arrival_drop=1.5)
+        self.assertEqual(bd[9], (-1.5, 3.0, 0.4))           # må være 1,5 K under basis ved ankomst
+        self.assertEqual(L.away_bounds(starts, [18.0] * 14, home, 17.0, -2.0, 3.0, 0.4, arrival_drop=3)[9][0], -1.0)
         b2 = L.away_bounds(starts[:1], [16.5], home, 17.0, -1.5, 3.0, 0.4)
         self.assertEqual(b2[0][0], 0.0)                     # fraværstemp over basis: ingen sænkning
 
@@ -253,3 +256,8 @@ class AwaySavingsTests(unittest.TestCase):
         self.assertEqual(L.away_room_target(16.39, 6.75, 15.0, 24), 16.5)    # varmer: planens temperatur
         self.assertEqual(L.away_room_target(15.02, 3.3, 15.0, 24), 15.0)     # holder bunden
         self.assertEqual(L.away_room_target(30, 9, 15.0, 24), 24)
+
+    def test_arrival_drop_saves_more(self):
+        s0 = L.away_savings(self.hours(72), **self.KW)
+        s15 = L.away_savings(self.hours(72), **self.KW, arrival_drop=1.5)
+        self.assertGreater(s15["varme_kwh"], s0["varme_kwh"])

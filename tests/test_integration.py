@@ -354,8 +354,8 @@ async def test_away_with_arrival(hass, setup, mqtt_mock, freezer):
         assert s.state.startswith(("genopvarmer", "varmer brugsvand")), s.state
         assert s.attributes["genopvarmning_start"] is not None
         assert s.attributes["vand_maal"] in (50, 60)
-        assert st.get("sensor.vp_mal_rum_dag").state == "20.0"                       # tilbage på basis
-        assert st.get("sensor.vp_mal_rum_nat").state == "20.0"                       # også om natten
+        assert st.get("sensor.vp_mal_rum_dag").state == "18.5"                       # basis 20 − 1,5 ved ankomst
+        assert st.get("sensor.vp_mal_rum_nat").state == "18.5"                       # også om natten
         vs = dt_util.parse_datetime(s.attributes["vand_start"])                       # planlagt opladning før ankomst
         assert dt_util.now() - timedelta(minutes=15) <= vs < dt_util.now() + timedelta(hours=3)
         coord = hass.data[DOMAIN][setup.entry_id]
@@ -459,3 +459,18 @@ async def test_away_savings_shown(hass, setup, mqtt_mock):
     assert a["besparelse_periode"] == "til hjemkomst"
     assert 119 <= a["besparelse_timer"] <= 120
     assert a["besparelse_kr"] > 0
+
+
+async def test_recover_after_arrival_holds_until_cheap(hass, setup, mqtt_mock):
+    """Efter hjemkomst holdes basis − 1,5 K, til prisniveauet er billigt (højst et døgn)."""
+    coord = hass.data[DOMAIN][setup.entry_id]
+    st = hass.states
+    with patch("asyncio.sleep", _fast):
+        await coord._away_end()                                   # som ved hjemkomst
+    assert coord.away["recover_until"] is not None
+    now = dt_util.now()
+    assert coord._recover_cap(now, "normal", "normal", 20.0, 17.0) == (18.5, 17.0)   # dagbasis 20 − 1,5
+    assert coord._recover_cap(now, "dyr", "dyr", 21.0, 21.0) == (18.5, 18.5)
+    assert coord._recover_cap(now, "billig", "billig", 21.0, 18.0) == (21.0, 18.0)  # billig strøm: slip
+    assert coord.away["recover_until"] is None
+    assert st.get("number.vp_fravaer_ankomst_under").state == "1.5"
