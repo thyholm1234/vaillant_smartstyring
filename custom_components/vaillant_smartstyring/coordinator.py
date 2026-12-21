@@ -918,9 +918,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if ai is not None:
                 arr = steps[ai]
                 info["expect"] = round(p["rum_dag_basis"] + arr.x_end, 1)
-                j = ai                            # genopvarmning = den sammenhængende stigning frem mod ankomst
-                while j >= 0 and steps[j].x_end > steps[j].x_start + 0.02:
+                floor = min(fr - p["rum_dag_basis"], 0.0) + 0.05
+                j = ai                            # genopvarmning = fra sidste time på fraværstemperaturen før ankomst
+                while j >= 0 and steps[j].x_end > floor:
                     j -= 1
+                if j < 0:                         # når ikke ned på fraværstemp.: den sammenhængende stigning
+                    j = ai
+                    while j >= 0 and steps[j].x_end > steps[j].x_start + 0.02:
+                        j -= 1
                 if j < ai:
                     info["reheat_at"] = steps[j + 1].start
             return t_dag, t_nat, info
