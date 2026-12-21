@@ -507,6 +507,17 @@ def away_bounds(starts: list[datetime], bases: list[float], home_at: datetime, a
     return out
 
 
+def away_room_target(planned: float, q: float, away_temp: float, max_temp: float, q_min: float = 0.3) -> float:
+    """Mål til VRC700 under fravær ud fra planens time.
+
+    Giver planen ingen varme i timen (huset køler frit af), skrives fraværstemperaturen, så VRC700
+    ikke varmer for at holde planens forventede temperatur. Ellers den planlagte temperatur ved timens slut.
+    """
+    if q < q_min:
+        return away_temp
+    return min(max(_half(planned), away_temp), max_temp)
+
+
 def reheat_hours(delta_k: float, cap: float, a: float, qmax: float, t_in: float, t_out: float) -> float:
     """Skøn over timer til at hæve huset ``delta_k`` K (uden plan): ekstra varme / overskudseffekt, +25 %."""
     if delta_k <= 0:

@@ -243,3 +243,10 @@ class AwaySavingsTests(unittest.TestCase):
 
     def test_empty(self):
         self.assertIsNone(L.away_savings([], **self.KW))
+
+    def test_away_room_target(self):
+        self.assertEqual(L.away_room_target(17.49, 0.0, 15.0, 24), 15.0)     # køler frit: skriv fraværstemp.
+        self.assertEqual(L.away_room_target(17.49, 0.2, 15.0, 24), 15.0)
+        self.assertEqual(L.away_room_target(16.39, 6.75, 15.0, 24), 16.5)    # varmer: planens temperatur
+        self.assertEqual(L.away_room_target(15.02, 3.3, 15.0, 24), 15.0)     # holder bunden
+        self.assertEqual(L.away_room_target(30, 9, 15.0, 24), 24)

@@ -695,7 +695,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             got = self._plan_offset(now) if steps else None
             if got and away_arg:      # planen er regnet mod dagbasis: samme mål dag og nat
                 plan_off = got[0]
-                t_dag = t_nat = min(max(logic._half(p["rum_dag_basis"] + plan_off), t_dag), p["max_rumtemp"])
+                t_dag = t_nat = logic.away_room_target(p["rum_dag_basis"] + plan_off, got[1].q, t_dag,
+                                                       p["max_rumtemp"])
             elif got and state in logic.LEVELS and prot == "ok":
                 plan_off = got[0]
                 pp = self._plan_params()
