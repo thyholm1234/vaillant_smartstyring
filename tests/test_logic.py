@@ -162,6 +162,27 @@ class TestGentle(unittest.TestCase):
         self.assertEqual(L.limit_step(19, 20, None, now, 0.5, timedelta(minutes=30)), 19.5)
         self.assertEqual(L.limit_step(21, None, None, now, 0.5, timedelta(minutes=30)), 21)
 
+    def test_recover_to_base_after_away(self):
+        # Hjemkomst fra fravær (14,5) ved normal pris: straks til basis 18
+        self.assertEqual(L.recover_to_base("normal", 18, 18, 14.5), 18)
+        # Billig pris (mål 19): straks til basis 18; resten (+1) dæmpes bagefter
+        self.assertEqual(L.recover_to_base("billig", 19, 18, 14.5), 18)
+        # Nattemperatur efter fravær
+        self.assertEqual(L.recover_to_base("normal", 16.5, 16.5, 14.5), 16.5)
+
+    def test_recover_to_base_keeps_gentle_cases(self):
+        # Dyr pris og forvarm: ingen spring, almindelig dæmpning
+        self.assertIsNone(L.recover_to_base("dyr", 17, 18, 14.5))
+        self.assertIsNone(L.recover_to_base("forvarm", 19, 18, 14.5))
+        # Allerede på eller over basis: billig +1 dæmpes som før
+        self.assertIsNone(L.recover_to_base("billig", 19, 18, 18))
+        # Sænkning (billig -> normal, 19 -> 18) dæmpes som før
+        self.assertIsNone(L.recover_to_base("normal", 18, 18, 19))
+        # Ukendt forrige værdi: lad limit_step tage over
+        self.assertIsNone(L.recover_to_base("normal", 18, 18, None))
+        # Mål under basis (indkøring/MPC): spring kun op til målet, ikke basis
+        self.assertEqual(L.recover_to_base("normal", 17.5, 18, 14.5), 17.5)
+
 
 class AwayTests(unittest.TestCase):
     def test_bounds(self):

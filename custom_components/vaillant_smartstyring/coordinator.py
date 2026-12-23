@@ -1102,19 +1102,22 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _away_end(self) -> None:
         await self._hwc_restore()
         prev = self.away.get("hwc_prev")
-        # efter hjemkomst: hold ankomsttemperaturen til strømmen er billig (højst et døgn)
+        # efter hjemkomst: hold ankomsttemperaturen, mens strømmen er dyr (højst et døgn)
         rec = (dt_util.now() + timedelta(hours=24)).isoformat() if self.p["fravaer_ankomst_under"] > 0 else None
         self.away = dict(AWAY_DEFAULT, hwc_prev=prev, recover_until=rec)
         self.datetimes["hjemkomst"] = None        # ryd hjemkomsttid efter brug
         await self._save()
 
     def _recover_cap(self, now: datetime, state: str, level: str, t_dag: float, t_nat: float) -> tuple[float, float]:
-        """Efter hjemkomst: hold ankomsttemperaturen (basis − fald), til prisniveauet er billigt (højst et døgn)."""
+        """Efter hjemkomst: hold ankomsttemperaturen (basis − fald), mens prisniveauet er dyrt (højst et døgn).
+
+        Ved normal eller billig pris slippes holdet med det samme.
+        """
         until = self.away.get("recover_until")
         if not until or self.away["active"]:
             return t_dag, t_nat
         end = dt_util.parse_datetime(until)
-        if end is None or now >= end or level == "billig" or state not in logic.LEVELS:
+        if end is None or now >= end or level in ("billig", "normal") or state not in logic.LEVELS:
             if state != "ude":
                 self.away["recover_until"] = None
             return t_dag, t_nat
@@ -1529,6 +1532,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Små ændringer: afvigelser fra basis dæmpes i indkøringen, og rummet flyttes højst 0,5 K pr. 30 min.
 
         Gælder kun prisstyringens niveauer; ude/pause/fejlsikring slår igennem med det samme.
+        Ved normal eller billig pris springes rummet dog straks op til basis, hvis det ligger under
+        (fx efter fravær eller en dyr periode), se ``logic.recover_to_base``.
         """
         p = self.p
         if state not in logic.LEVELS:
@@ -1542,9 +1547,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self.sw["vand_plan"]:
             water = int(logic.soften(water, p["varmt_vand_basis"], ramp, 1))
         out = []
-        for key, ent, t in (("day", "z1daytemp", day), ("night", "z1nighttemp", night)):
+        for key, ent, t, base in (("day", "z1daytemp", day, p["rum_dag_basis"]),
+                                  ("night", "z1nighttemp", night, p["rum_nat_basis"])):
             cur = self._nibe_room_now() if self.nibe else _num(self.hass, self.e(ent))
             prev, at = self._slew.get(key, (cur, None))
+            jump = logic.recover_to_base(state, t, base, prev)
+            if jump is not None:
+                self._slew[key] = (jump, now)
+                out.append(jump)
+                continue
             new = logic.limit_step(t, prev, at, now, 0.5, timedelta(minutes=30))
             if new != prev:
                 at = now

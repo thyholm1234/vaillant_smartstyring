@@ -281,6 +281,20 @@ def soften(target: float, base: float, factor: float, step: float) -> float:
     return base + (n * step if d >= 0 else -n * step)
 
 
+def recover_to_base(state: str, target: float, base: float, prev: float | None) -> float | None:
+    """Ved normal eller billig pris springes rummet straks op til basis (normal måltemp).
+
+    Bruges efter fravær, pause eller en dyr periode, hvor den skrevne værdi ligger under basis:
+    i stedet for at kravle 0,5 K pr. 30 min sættes den med det samme til ``min(target, base)``.
+    Returnerer den nye startværdi, eller ``None`` når den almindelige dæmpning skal bruges.
+    Tillæg over basis (fx billig +1) og alle sænkninger dæmpes stadig.
+    """
+    if state not in ("normal", "billig") or prev is None:
+        return None
+    floor = min(target, base)
+    return floor if prev < floor else None
+
+
 def limit_step(target: float, prev: float | None, last_change: datetime | None, now: datetime,
                max_k: float, every: timedelta) -> float:
     """Flyt højst ``max_k`` pr. ``every`` fra forrige værdi (små ændringer løbende)."""
