@@ -32,6 +32,7 @@ from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+HISTORY_HOURS = 24 * 90   # timer gemt til husmodel og efterbetragtning (matcher glemsel på ca. 30 dages halveringstid)
 # NIBE: integratorer der i stedet følger NIBEs timetællere (rå nøgle i _raw)
 NIBE_COUNTERS = {"elforbrug_malt": "el_h", "varme_malt": "heat_h", "rumvarme_malt": "heat_hc_h"}
 # input_boolean-hjælpere der spejles begge veje til integrationens kontakter (hvis de findes),
@@ -322,7 +323,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "seeded": not self._seed, "ctrl_since": iso(self.ctrl_since),
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
-            "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:], "x_mod_setpunkt": True,
+            "history": self.history[-HISTORY_HOURS:], "bt_days": self.bt_days[-60:], "x_mod_setpunkt": True,
             "room_corr": self.room_corr, "room_corr_at": iso(self.room_corr_at),
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
@@ -456,7 +457,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                              "cop": round(d["cope"], 2), "price": round(d["price"], 4),
                              "off": round(d.get("off", 0.0), 2),
                              "x": round(d["room"] - d["tset"], 2) if d.get("room") is not None else None})
-        self.history = self.history[-24 * 40:]
+        self.history = self.history[-HISTORY_HOURS:]
         self._run_backtests()
         if idx - self._rc_idx >= 24 and sum(1 for r in self.history if r.get("x") is not None) >= 80:
             self._rc_idx = idx

@@ -211,7 +211,7 @@ class DemandLearner:
     PRIOR_SD = (0.15, 0.004, 1.0, 5.0)
     LIMITS = ((0.05, 1.5), (0.0, 0.05), (0.0, 6.0), (0.0, 40.0))
     NOISE_SD = 0.7        # kW pr. timemåling
-    FORGET = 0.998        # pr. time (halveringstid ≈ 14 dage)
+    FORGET = 0.99904      # pr. time (halveringstid ≈ 30 dage)
 
     def __init__(self, prior_a: float | None = None) -> None:
         self.prior = list(self.PRIOR)
