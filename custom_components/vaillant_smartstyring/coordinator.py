@@ -237,6 +237,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.rc = sv.get("rc") or None
         self._rc_idx = int(sv.get("rc_idx") or 0)
         self.history = list(sv.get("history") or [])
+        if not sv.get("x_mod_setpunkt"):
+            # ældre versioner målte rumafvigelsen mod rumtemperaturen selv (altid 0): kassér den og husmodellen
+            self.history = [{**r, "x": None} for r in self.history]
+            self.rc, self._rc_idx = None, 0
         self.bt_days = list(sv.get("bt_days") or [])
         for grp, objs in (("integrators", self.integrators), ("periods", self.periods)):
             for k, o in objs.items():
@@ -315,7 +319,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "seeded": not self._seed, "ctrl_since": iso(self.ctrl_since),
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
-            "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:],
+            "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:], "x_mod_setpunkt": True,
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
             "windows": {k: w.dump() for k, w in self.windows.items()},
@@ -423,7 +427,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         prev_key = self._hour.hour
         done = self._hour.add(str(int(ts // 3600)), dt_s, {
             "q": b["varmeeffekt_rum"], "to": outside, "need": need, "cope": cope, "w": wind, "s": sun, "hwc": hwc,
-            "tin": room if room is not None else self._tin_set(now), "room": room, **(extra or {})})
+            "tin": room if room is not None else self._tin_set(now), "tset": self._tin_set(now), "room": room, **(extra or {})})
         if not done or prev_key is None:
             return
         idx = int(prev_key)
@@ -447,7 +451,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.history.append({"i": idx, "q": round(d["q"], 3) if clean else None, "need": round(d["need"], 3),
                              "cop": round(d["cope"], 2), "price": round(d["price"], 4),
                              "off": round(d.get("off", 0.0), 2),
-                             "x": round(d["room"] - d["tin"], 2) if d.get("room") is not None else None})
+                             "x": round(d["room"] - d["tset"], 2) if d.get("room") is not None else None})
         self.history = self.history[-24 * 40:]
         self._run_backtests()
         if idx - self._rc_idx >= 24 and sum(1 for r in self.history if r.get("x") is not None) >= 80:
@@ -815,8 +819,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         x = self._raw()
         outside = _num(hass, self.raw_entity("outside"))
         outside_b = outside if self.nibe else _num(hass, f"sensor.{self.ep}_broadcast_outsidetemp", outside)
-        room = self._room_measured() if self.nibe else (
-            _num(hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None)
+        room = self._room_measured()
         status = x.get("status") or ""
         if self._seed and ebus_ok:
             self._seed_basis()

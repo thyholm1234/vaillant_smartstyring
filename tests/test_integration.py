@@ -7,7 +7,9 @@ import pytest
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
+from custom_components.vaillant_smartstyring import logic
 from custom_components.vaillant_smartstyring.const import DEFAULTS, DOMAIN
+from custom_components.vaillant_smartstyring.coordinator import STORE_VERSION
 
 EP = "heating_ebusd"
 _orig_sleep = asyncio.sleep
@@ -509,3 +511,51 @@ async def test_vaillant_does_not_mirror_old_helpers(hass, setup, mqtt_mock):
     assert coord.sw["ude"]
     await coord.async_refresh()
     assert hass.states.get("input_boolean.vp_ude").state == "off"
+
+
+ROOM = "sensor.stue_vaegtet"
+
+
+def _entry_with_room_sensor(hass):
+    _prices(hass)
+    _ebus(hass)
+    hass.states.async_set(ROOM, "21.5")
+    entry = MockConfigEntry(domain=DOMAIN, data={**DEFAULTS, "poll_ebusd": False, "room_sensor": ROOM})
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def _start(hass, entry):
+    with patch("asyncio.sleep", _fast):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return hass.data[DOMAIN][entry.entry_id]
+
+
+async def test_room_deviation_is_measured_against_setpoint(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    coord.history, coord._hour, coord._learn_ts = [], type(coord._hour)(), None
+    b = {"kompressor": True, "varmeeffekt": 4.0, "varmeeffekt_rum": 4.0}
+    start = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    for k in range(14):     # en hel time + skiftet til næste
+        coord._learn({}, b, start + timedelta(minutes=5 * k), 5.0, 21.5, {"price": 1.0})
+    assert coord.history[-1]["x"] == pytest.approx(21.5 - coord.p["rum_dag_basis"])
+
+
+async def test_external_room_sensor_guards_room_target(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    with patch.object(logic, "room_target", wraps=logic.room_target) as spy:
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+    assert spy.call_args_list and all(c.args[2] == 21.5 for c in spy.call_args_list)
+
+
+async def test_drops_room_data_saved_by_older_versions(hass, hass_storage, mqtt_mock):
+    entry = _entry_with_room_sensor(hass)
+    key = f"{DOMAIN}.{entry.entry_id}"
+    row = {"i": 1, "q": 3.0, "need": 3.0, "cop": 4.0, "price": 1.0, "off": 0.0, "x": 0.0}
+    hass_storage[key] = {"version": STORE_VERSION, "key": key, "data": {
+        "history": [row], "rc": {"two": False, "ca": 1.0, "h": 1.0, "cm": 8.0, "gain": 0.0}, "rc_idx": 5}}
+    coord = await _start(hass, entry)
+    assert coord.history[0]["x"] is None and coord.history[0]["q"] == 3.0
+    assert coord.rc is None and coord._rc_idx == 0
