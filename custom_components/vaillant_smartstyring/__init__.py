@@ -18,6 +18,8 @@ from .coordinator import VaillantCoordinator
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coord = VaillantCoordinator(hass, entry)
     await coord.async_setup()
+    # indstillinger (fx rumføler) læses kun ved opstart: genindlæs, når de ændres
+    entry.async_on_unload(entry.add_update_listener(_options_updated))
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
     started = dt_util.utcnow()          # før de nye entiteter skriver tilstand
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -80,6 +82,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         ("learning_reset", "async_learning_reset")):
             reg(DOMAIN, name, background(m))
     return True
+
+
+async def _options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
