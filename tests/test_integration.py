@@ -589,3 +589,12 @@ async def test_room_correction_is_written_and_remembered(hass, hass_storage, mqt
     coord = await _start(hass, entry)
     assert coord.room_corr == -1.5
     assert float(hass.states.get("sensor.vp_rum_korrektion").state) == -1.5
+
+
+async def test_room_correction_can_be_set_as_starting_point(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    await hass.services.async_call("number", "set_value",
+                                   {"entity_id": "number.vp_rum_korrektion", "value": -2.5}, blocking=True)
+    await hass.async_block_till_done()
+    assert coord.room_corr == -2.5 and coord.room_corr_at is not None
+    assert float(hass.states.get("sensor.vp_rum_korrektion").state) == -2.5

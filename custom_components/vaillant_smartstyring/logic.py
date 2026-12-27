@@ -265,7 +265,7 @@ def room_target(state: str, base: float, room: float | None, p: dict) -> float:
 CORR_BAND = 0.3                 # K: inden for dette røres korrektionen ikke
 CORR_STEP = 0.5                 # K pr. trin (VRC700's opløsning)
 CORR_WAIT = timedelta(hours=2)  # huset reagerer langsomt: højst ét trin pr. periode
-CORR_LIMITS = (-3.0, 1.0)
+CORR_LIMITS = (-4.0, 1.0)
 
 
 def room_correction(corr: float, room: float, target: float, base: float) -> float:

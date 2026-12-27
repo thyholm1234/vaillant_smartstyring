@@ -295,5 +295,5 @@ class RoomCorrectionTests(unittest.TestCase):
         self.assertEqual(L.room_correction(0.0, 19.4, 19.0, 20.0), 0.0)     # sænkning
 
     def test_bounded(self):
-        self.assertEqual(L.room_correction(-3.0, 25.0, 20.0, 20.0), -3.0)
+        self.assertEqual(L.room_correction(-4.0, 25.0, 20.0, 20.0), -4.0)
         self.assertEqual(L.room_correction(1.0, 15.0, 20.0, 20.0), 1.0)
