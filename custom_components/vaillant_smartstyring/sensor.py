@@ -19,6 +19,7 @@ SENSORS = [
     ("target_day", "VP mål rum dag", "°C", SensorDeviceClass.TEMPERATURE),
     ("target_night", "VP mål rum nat", "°C", SensorDeviceClass.TEMPERATURE),
     ("target_water", "VP mål varmt vand", "°C", SensorDeviceClass.TEMPERATURE),
+    ("rum_korrektion", "VP rum korrektion", "K", None),
     ("next_dear", "VP næste dyre periode", None, SensorDeviceClass.TIMESTAMP),
     ("next_dear_avg", "VP næste dyre periode snitpris", "DKK/kWh", None),
     ("forvarm_ratio", "VP forvarm prisforhold", "x", None),
@@ -30,6 +31,7 @@ SENSORS = [
 ]
 # talværdier med langtidsstatistik (som de tidligere skabelonsensorer)
 SENSOR_MEASURED = {"rank", "target_day", "target_night", "target_water", "next_dear_avg", "forvarm_ratio",
+                   "rum_korrektion",
                    "forecast_min"}
 
 

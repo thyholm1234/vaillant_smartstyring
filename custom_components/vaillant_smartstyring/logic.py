@@ -262,6 +262,25 @@ def room_target(state: str, base: float, room: float | None, p: dict) -> float:
     return _half(t)
 
 
+CORR_BAND = 0.3                 # K: inden for dette røres korrektionen ikke
+CORR_STEP = 0.5                 # K pr. trin (VRC700's opløsning)
+CORR_WAIT = timedelta(hours=2)  # huset reagerer langsomt: højst ét trin pr. periode
+CORR_LIMITS = (-3.0, 1.0)
+
+
+def room_correction(corr: float, room: float, target: float, base: float) -> float:
+    """Ny korrektion af rummålet til anlægget ud fra den målte rumtemperatur (lukket sløjfe).
+
+    ``target`` er periodens rummål inkl. prisflytning. Mellem ``base`` og ``target`` er der ingen justering,
+    så forvarmning ikke regnes som "for varmt" og en sænkning ikke som "for koldt".
+    """
+    if room > max(target, base) + CORR_BAND:
+        corr -= CORR_STEP
+    elif room < min(target, base) - CORR_BAND:
+        corr += CORR_STEP
+    return min(max(corr, CORR_LIMITS[0]), CORR_LIMITS[1])
+
+
 def ramp_factor(days_active: float, confidence: float, ramp_days: float) -> float:
     """Indkøring: hvor stor en del af de ønskede afvigelser fra basis der bruges (0,25..1).
 

@@ -136,6 +136,7 @@ SWITCHES: list[tuple[str, str, bool]] = [
     ("vand_billigste_blok", "VP vand billigste blok", False),
     ("ude", "VP fravær", False),
     ("brug_vrc_rumfoeler", "VP brug VRC700-rumføler", False),
+    ("rum_selvjustering", "VP rum selvjustering", True),
     ("legionella", "VP legionella", False),
     ("natsaenkning", "VP natsænkning", False),
     ("stop_radiatorpumpe_under_varmt_vand", "VP stop radiatorpumpe under varmt vand", False),
@@ -216,7 +217,7 @@ STR_RAW = {"status", "pumpstate"}
 # Indstillinger der kun giver mening for ét anlæg (entiteterne oprettes kun dér)
 NIBE_ONLY_NUMBERS = {"k_pr_trin", "basis_forskydning", "vand_hysterese", "veto_timer"}
 NIBE_ONLY_SWITCHES = {"natsaenkning"}
-EBUSD_ONLY_SWITCHES = {"brug_vrc_rumfoeler", "tp_aktiv_1", "tp_aktiv_2", "tp_aktiv_3"}
+EBUSD_ONLY_SWITCHES = {"brug_vrc_rumfoeler", "rum_selvjustering", "tp_aktiv_1", "tp_aktiv_2", "tp_aktiv_3"}
 EBUSD_ONLY_SELECTS = {"parameter", "tp_program", "tp_dag", "tp_gem_til"}
 
 # Integratorer (effekt → energi): key, navn, kilde i basic/raw, device_class, enhed

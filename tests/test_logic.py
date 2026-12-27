@@ -282,3 +282,18 @@ class AwaySavingsTests(unittest.TestCase):
         s0 = L.away_savings(self.hours(72), **self.KW)
         s15 = L.away_savings(self.hours(72), **self.KW, arrival_drop=1.5)
         self.assertGreater(s15["varme_kwh"], s0["varme_kwh"])
+
+
+class RoomCorrectionTests(unittest.TestCase):
+    def test_steps_down_when_too_warm_and_up_when_too_cold(self):
+        self.assertEqual(L.room_correction(0.0, 22.2, 20.0, 20.0), -0.5)
+        self.assertEqual(L.room_correction(-1.0, 19.0, 20.0, 20.0), -0.5)
+        self.assertEqual(L.room_correction(-1.0, 20.2, 20.0, 20.0), -1.0)
+
+    def test_price_shifting_is_not_counted_as_error(self):
+        self.assertEqual(L.room_correction(0.0, 21.5, 22.0, 20.0), 0.0)     # forvarmning
+        self.assertEqual(L.room_correction(0.0, 19.4, 19.0, 20.0), 0.0)     # sænkning
+
+    def test_bounded(self):
+        self.assertEqual(L.room_correction(-3.0, 25.0, 20.0, 20.0), -3.0)
+        self.assertEqual(L.room_correction(1.0, 15.0, 20.0, 20.0), 1.0)

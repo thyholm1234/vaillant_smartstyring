@@ -110,6 +110,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._plan_xm0: float | None = None      # massens afvigelse (2-knude-modellen)
         self.tank = learning.TankLearner()
         self.rc: dict | None = None               # senest tilpassede husmodel (house.fit)
+        self.room_corr = 0.0                      # K lagt til rummålet, så den målte temperatur rammer det ønskede
+        self.room_corr_at: datetime | None = None
         self._rc_idx = 0
         self._off_now: float = 0.0
         self.history: list[dict] = []     # afsluttede timer (til backtest)
@@ -196,7 +198,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---- livscyklus ------------------------------------------------------
     async def async_setup(self) -> None:
         sv = await self._store.async_load() or {}
-        for k in ("pause_until", "lock_until", "last_charged", "scop_start_ts", "curve_at", "leg_last", "leg_attempt"):
+        self.room_corr = float(sv.get("room_corr") or 0.0)
+        for k in ("room_corr_at", "pause_until", "lock_until", "last_charged", "scop_start_ts", "curve_at", "leg_last", "leg_attempt"):
             if sv.get(k):
                 setattr(self, k, dt_util.parse_datetime(sv[k]))
         self.lock_target = sv.get("lock_target", self.lock_target)
@@ -320,6 +323,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
             "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:], "x_mod_setpunkt": True,
+            "room_corr": self.room_corr, "room_corr_at": iso(self.room_corr_at),
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
             "windows": {k: w.dump() for k, w in self.windows.items()},
@@ -898,6 +902,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         t_vand = logic.water_target(state, self.sw["vand_plan"], self.lock_until, self.lock_target, now, p)
         t_dag, t_nat, t_vand = self._gentle(state, t_dag, t_nat, t_vand, now)
         self._off_now = (t_dag - p["rum_dag_basis"]) if plan_off is not None else 0.0
+        t_dag, t_nat = self._correct_room(now, state, prot, room, t_dag, t_nat)
 
         deadlines = []
         for key, tk in (("vand_frist_1", "vand_frist_1_temp"), ("vand_frist_2", "vand_frist_2_temp")):
@@ -915,6 +920,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                    outside=outside, power=_num(hass, self.raw_entity("power"), 0) or 0,
                                    room=room, left_min=left, p=p),
             "target_day": t_dag, "target_night": t_nat, "target_water": t_vand,
+            "rum_korrektion": self.room_corr if self._corr_active() else 0.0,
             "plan": self._plan_outputs(steps, plan_off, now),
             "next_dear": nd[0] if nd else None, "next_dear_avg": round(nd[1], 3) if nd else None,
             "forvarm_ratio": ratio or None, "forecast_min": self.forecast_min,
@@ -1553,6 +1559,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for key, ent, t, base in (("day", "z1daytemp", day, p["rum_dag_basis"]),
                                   ("night", "z1nighttemp", night, p["rum_nat_basis"])):
             cur = self._nibe_room_now() if self.nibe else _num(self.hass, self.e(ent))
+            if cur is not None and self._corr_active():
+                cur -= self.room_corr       # anlæggets værdi indeholder korrektionen
             prev, at = self._slew.get(key, (cur, None))
             jump = logic.recover_to_base(state, t, base, prev)
             if jump is not None:
@@ -1565,6 +1573,26 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._slew[key] = (new, at)
             out.append(new)
         return out[0], out[1], water
+
+    def _corr_active(self) -> bool:
+        """Selvjustering kræver en valgt rumføler; NIBE styres med forskydning og er ikke omfattet."""
+        return bool(self.room_sensor) and not self.nibe and self.sw["rum_selvjustering"]
+
+    def _correct_room(self, now: datetime, state: str, prot: str, room: float | None,
+                      day: float, night: float) -> tuple[float, float]:
+        """Læg den lærte korrektion på rummålene, og juster den højst hver anden time.
+
+        Kun prisstyringens niveauer: fravær, pause, slukket og fejlsikring røres ikke.
+        """
+        if not self._corr_active() or state not in logic.LEVELS:
+            return day, night
+        waited = self.room_corr_at is None or now - self.room_corr_at >= logic.CORR_WAIT
+        if room is not None and prot == "ok" and waited:
+            new = logic.room_correction(self.room_corr, room, day if self._is_day(now) else night,
+                                        self._tin_set(now))
+            if new != self.room_corr:
+                self.room_corr, self.room_corr_at = new, now
+        return day + self.room_corr, night + self.room_corr
 
     def _nibe_room_now(self) -> float | None:
         """Det rummål (°C), NIBEs nuværende varmeforskydning svarer til."""
@@ -1893,6 +1921,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_learning_reset(self) -> None:
         self.cop_learner, self.demand = learning.CopLearner(), learning.DemandLearner()
         self.tank, self.rc, self._plan_xm0 = learning.TankLearner(), None, None
+        self.room_corr, self.room_corr_at = 0.0, None
         self._hour, self._prev_room = learning.HourAccumulator(), None
         await self._save()
         await self.async_refresh()

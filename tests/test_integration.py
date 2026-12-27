@@ -559,3 +559,33 @@ async def test_drops_room_data_saved_by_older_versions(hass, hass_storage, mqtt_
     coord = await _start(hass, entry)
     assert coord.history[0]["x"] is None and coord.history[0]["q"] == 3.0
     assert coord.rc is None and coord._rc_idx == 0
+
+
+async def test_room_correction_lowers_target_at_most_every_two_hours(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))       # huset er 21,5 °C
+    now = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    coord.room_corr, coord.room_corr_at = 0.0, None
+    base = coord._tin_set(now)
+
+    def run(at, state="normal", prot="ok", room=base + 2):
+        return coord._correct_room(at, state, prot, room, base, base)
+
+    assert run(now) == (base - 0.5, base - 0.5)
+    assert run(now + timedelta(hours=1)) == (base - 0.5, base - 0.5)
+    assert run(now + timedelta(hours=2)) == (base - 1.0, base - 1.0)
+    assert run(now + timedelta(hours=5), state="ude") == (base, base)        # fravær røres ikke
+    assert run(now + timedelta(hours=5), prot="kulde") == (base - 1.0, base - 1.0)   # holdes, justeres ikke
+    assert run(now + timedelta(hours=5), room=None) == (base - 1.0, base - 1.0)
+    coord.sw["rum_selvjustering"] = False
+    assert run(now + timedelta(hours=9)) == (base, base)
+    assert coord.room_corr == -1.0
+
+
+async def test_room_correction_is_written_and_remembered(hass, hass_storage, mqtt_mock):
+    entry = _entry_with_room_sensor(hass)
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = {"version": STORE_VERSION, "key": key, "data": {
+        "room_corr": -1.5, "room_corr_at": dt_util.now().isoformat(), "x_mod_setpunkt": True}}
+    coord = await _start(hass, entry)
+    assert coord.room_corr == -1.5
+    assert float(hass.states.get("sensor.vp_rum_korrektion").state) == -1.5
