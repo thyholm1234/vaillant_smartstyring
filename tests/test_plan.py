@@ -49,6 +49,21 @@ class PlanTests(unittest.TestCase):
         s2 = P.plan(hours([-1.0] * 3 + [1.0] * 21), 0.0, **KW)
         self.assertLessEqual(max(x.x_end for x in s2[:3]), KW["hi"] + 1e-6)
 
+    def test_stores_cheap_heat_above_base(self):
+        """Med styring af rummålet må huset gå over basis i billige timer før dyre timer."""
+        pr = [0.5] * 8 + [2.3] * 5 + [1.0] * 11
+        kw = {**KW, "lo": -1.0, "hi": 1.0, "cap": 4.5, "comfort": 0.2, "act": P.Actuator(0.55, 2.0)}
+        s = P.plan(hours(pr, need=4.5), 0.0, **kw)
+        old, P.OVER_WEIGHT = P.OVER_WEIGHT, 1.0
+        try:
+            sym = P.plan(hours(pr, need=4.5), 0.0, **kw)
+        finally:
+            P.OVER_WEIGHT = old
+        self.assertGreater(max(x.x_end for x in s), max(x.x_end for x in sym))
+        self.assertLessEqual(max(x.x_end for x in s), 1.0 + 1e-6)
+        # uden håndtag (NIBE) er straffen uændret
+        self.assertEqual(P._discomfort(0.5, None), 0.25)
+
     def test_empty_and_bad_start(self):
         self.assertEqual(P.plan([], 0.0, **KW), [])
         s = P.plan(hours([1.0] * 6), 10.0, **KW)      # start uden for båndet klemmes

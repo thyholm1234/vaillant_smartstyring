@@ -33,6 +33,7 @@ COP kommer fra den lærte model, husets varmebehov (inkl. sol og vind) fra den l
 **Uden rumføler og på NIBE** skrives den planlagte rumtemperatur som måltemperatur (afrundet til 0,5 °C).
 
 `VP plan status` viser, om planen styrer, og hvad der eventuelt mangler (priser, rumføler, prognose, forbindelse). Beskyttelser (failsafe, bagud, kulde), pause og fravær har altid forrang (under fravær med hjemkomst bruges planen til genopvarmningen, se nedenfor). Slå planen fra med `VP optimeret rumplan (MPC)` for at gå tilbage til de faste tillæg/fradrag.
+Når planen flytter VRC700's rummål, vejer straffen kun en fjerdedel *over* basis, så der gerne må lagres billig varme før dyre timer.
 Justér med `VP plan komfortstraf` (højere = mere stabil temperatur), `VP plan kWh-straf` og min/max varmeeffekt.
 
 **Backtest kører altid.** Hver time gemmes behov, COP og pris. Efter hvert døgn beregnes varmeudgiften i tre scenarier med samme COP-model, så kun *timingen* tæller: *uden flytning*, *faktisk* og *ideel* (fuld forudsigelse). Sensorerne `VP backtest …` viser opnået besparelse, mulig besparelse og effektivitet de seneste 7 døgn. Testsuiten kræver desuden, at planlæggeren aldrig er dyrere end ingen flytning. Eget historik-data kan prøves med `python3 tools/backtest_csv.py data.csv` (kolonner: start, q, need, cop, price).
@@ -102,6 +103,7 @@ Dashboardet til NIBE laves med `python3 tools/nibe_dashboard.py` (oversætter eb
 ## Blød start
 - **Basis fra VRC700:** Ved første start sættes *VP rum dag basis*, *rum nat basis* og *varmt vand basis* til det, VRC700 står på (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`). Der skrives intet, før de er hentet. Har du allerede sat basisværdier, beholdes de.
 - **Indkøring:** Afvigelserne fra basis (pristillæg/-fradrag og MPC-planens forskydning) starter ved 25 % og vokser til fuld styrke over *VP indkøring dage* (standard 21). Det går hurtigere, hvis varmebehovsmodellen bliver sikker før tid. Sensoren `VP indkøring` viser den aktuelle styrke i %. Sæt dagene til 0 for at styre med fuld styrke med det samme.
+- **Ladehysterese:** VRC700 lader først, når beholderen er `CylinderChargeHyst` (typisk 5 K) under målet. Vandplanen sætter derfor målet mindst så højt over beholderen, dog højst `vand_max_temp`, og `VP vand sidst opladet` opdateres først, når opladningen faktisk er startet.
 - **Små skridt:** Rummålene flyttes højst 0,5 °C pr. 30 min (1 °C, når planen flytter målet), også efter indkøringen. Fravær, pause og fejlsikring slår igennem med det samme.
 
 Entiteterne hedder `sensor.vp_…`, `number.vp_…`, `switch.vp_…`, `select.vp_…`, `time.vp_…`, `text.vp_…` (fast `entity_id`, uafhængigt af enhedsnavn).

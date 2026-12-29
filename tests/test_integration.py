@@ -735,3 +735,45 @@ async def test_hot_water_mode_is_restored_after_restart(hass, hass_storage, mqtt
     hass_storage[key] = {"version": STORE_VERSION, "key": key, "data": {"hwc_day_prev": "auto", "x_mod_setpunkt": True}}
     coord = await _start(hass, entry)
     assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["auto"] and coord.hwc_day_prev is None
+
+
+async def test_planned_charge_is_only_noted_when_it_starts(hass, setup, mqtt_mock):
+    """VRC700 kan tage imod ladebeskeden uden at lade; så må opladningen ikke noteres som gennemført."""
+    coord = hass.data[DOMAIN][setup.entry_id]
+    s = hass.states.async_set
+    assert coord._tank_params()["vand_ladehysterese"] == 5          # ikke læst endnu: VRC700's standard
+    s(f"sensor.{EP}_700_cylinderchargehyst", "7")
+    assert coord._tank_params()["vand_ladehysterese"] == 7
+    s(f"sensor.{EP}_700_hwcstoragetemp", "44")
+    until = dt_util.now() + timedelta(hours=1)
+    with patch("asyncio.sleep", _fast):
+        coord.last_charged = None
+        await coord._start_charge(46.0, until)
+        assert "load" in published(mqtt_mock, "ebusd/700/HwcSFMode/set")
+        assert coord.last_charged is None and coord._charging is False
+        s(f"sensor.{EP}_hmu_rundatastatuscode", "hwc_compressor_active")
+        await coord._start_charge(50.0, until)
+        assert coord.last_charged is not None and coord._charging is False
+
+
+async def test_radiator_pump_stops_during_lifted_charge(hass, setup, mqtt_mock):
+    """Radiatorpumpen slukkes, når varmepumpen laver varmt vand, og tændes igen bagefter."""
+    coord = hass.data[DOMAIN][setup.entry_id]
+    calls = []
+
+    async def svc(call):
+        calls.append(call.service)
+        hass.states.async_set("switch.radpumpe", "off" if call.service == "turn_off" else "on")
+
+    hass.services.async_register("switch", "turn_off", svc)
+    hass.services.async_register("switch", "turn_on", svc)
+    hass.states.async_set("switch.radpumpe", "on")
+    coord.rad_switch, coord.sw["stop_radiatorpumpe_under_varmt_vand"] = "switch.radpumpe", True
+    now = dt_util.now()
+    await coord._small_automations({"status": "heat_compressor_active"}, now, True, {})
+    assert calls == []
+    await coord._small_automations({"status": "hwc_compressor_active"}, now, True, {})
+    assert calls == ["turn_off"]
+    await coord._small_automations({"status": "heat_compressor_active"}, now + timedelta(minutes=30), True, {})
+    await coord._small_automations({"status": "heat_compressor_active"}, now + timedelta(minutes=32), True, {})
+    assert calls == ["turn_off", "turn_on"]

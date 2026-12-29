@@ -34,6 +34,7 @@ _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
 HISTORY_HOURS = 24 * 90   # timer gemt til husmodel og efterbetragtning (matcher glemsel på ca. 30 dages halveringstid)
 BT_DAYS = 100             # skal dække HISTORY_HOURS, ellers regnes de ældste døgn igen og igen og fortrænger de nyeste
+CHARGE_HYST = 5.0         # K: VRC700's ladehysterese (CylinderChargeHyst), når den ikke er læst endnu
 ROOM_STALE = timedelta(hours=6)   # rumføler uden livstegn så længe bruges ikke
 # NIBE: integratorer der i stedet følger NIBEs timetællere (rå nøgle i _raw)
 NIBE_COUNTERS = {"elforbrug_malt": "el_h", "varme_malt": "heat_h", "rumvarme_malt": "heat_hc_h"}
@@ -539,7 +540,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         t = p["varmt_vand_basis"] + 2
         return {"vand_afkoling": round(self.tank.loss(p["vand_afkoling"], t), 3),
                 "vand_opvarmning": round(self.tank.rate(p["vand_opvarmning"], p["vand_afkoling"]), 2),
-                "vand_kwh_pr_k": round(self.tank.kwh_per_k(p["vand_kwh_pr_k"], p["vand_opvarmning"], p["vand_afkoling"]), 3)}
+                "vand_kwh_pr_k": round(self.tank.kwh_per_k(p["vand_kwh_pr_k"], p["vand_opvarmning"], p["vand_afkoling"]), 3),
+                "vand_ladehysterese": self._charge_hyst()}
+
+    def _charge_hyst(self) -> float:
+        """VRC700's ladehysterese (K). NIBE lader fra lige under målet og har ingen."""
+        if self.nibe:
+            return 0.0
+        v = _num(self.hass, self.e("cylinderchargehyst"))
+        return v if v is not None and 0 < v <= 20 else CHARGE_HYST
 
     def _cap(self) -> float:
         """Husets varmekapacitet: indstillingen, justeret af målingerne, når der er en rumføler."""
@@ -1587,8 +1596,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.ctrl_since is None:
             self.ctrl_since = now
         ramp = self._ramp(now)
-        day = logic.soften(day, p["rum_dag_basis"], ramp, 0.5)
-        night = logic.soften(night, p["rum_nat_basis"], ramp, 0.5)
+        day = logic.soften(day, p["rum_dag_basis"], ramp, 0.5, self._shift_on)
+        night = logic.soften(night, p["rum_nat_basis"], ramp, 0.5, self._shift_on)
         if not self.sw["vand_plan"]:
             water = int(logic.soften(water, p["varmt_vand_basis"], ramp, 1))
         out = []
@@ -1802,6 +1811,17 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.last_charged = now
                 await self._save()
 
+    async def _charge_started(self, before: float | None) -> bool:
+        """Vent op til 20 min på, at varmepumpen laver varmt vand, eller at beholderen er blevet varmere."""
+        for _ in range(40):
+            st = self.hass.states.get(self.raw_entity("status"))
+            now_temp = _num(self.hass, self.raw_entity("storage"))
+            if (st and st.state.startswith("hwc")) or (
+                    before is not None and now_temp is not None and now_temp >= before + 1):
+                return True
+            await asyncio.sleep(30)
+        return False
+
     async def _start_charge(self, target: float, until: datetime) -> None:
         try:
             self.lock_target, self.lock_until = target, until
@@ -1811,7 +1831,12 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if self._hwc_target_set(target):
                     break
                 await asyncio.sleep(5)
+            before = _num(self.hass, self.raw_entity("storage"))
             await self._hw_load()
+            if not self.nibe and not await self._charge_started(before):
+                _LOGGER.warning("Varmt vand: anlægget startede ikke opladningen til %s °C (beholder %s °C)",
+                                target, before)
+                return
             self.last_charged = dt_util.now()
             await self._save()
             _LOGGER.info("Varmt vand: planlagt opladning til %s °C startet", target)

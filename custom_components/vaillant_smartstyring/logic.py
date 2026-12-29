@@ -321,10 +321,13 @@ def ramp_factor(days_active: float, confidence: float, ramp_days: float) -> floa
     return round(0.25 + 0.75 * prog, 2)
 
 
-def soften(target: float, base: float, factor: float, step: float) -> float:
-    """Skalér afvigelsen fra basis og afrund til ``step`` (rundes mod basis)."""
+def soften(target: float, base: float, factor: float, step: float, nearest: bool = False) -> float:
+    """Skalér afvigelsen fra basis og afrund til ``step`` (mod basis, eller til nærmeste trin).
+
+    Planens trin er 1 K. Rundes 0,92 K mod basis, bliver det til 0,5 K, og halvdelen af planen går tabt.
+    """
     d = (target - base) * factor
-    n = int(abs(d) / step + 1e-9)
+    n = int(abs(d) / step + (0.5 if nearest else 1e-9))
     return base + (n * step if d >= 0 else -n * step)
 
 
@@ -453,10 +456,17 @@ def water_plan_until(slots: list[Slot], now: datetime, storage_temp: float, dead
     return _plan_deadlines(_price_queue(slots, nowts), nowts, storage_temp, [(D, required)], pw)
 
 
+def water_lift(hysteresis: float) -> float:
+    """Mindste løft (K) af beholderen, der får anlægget til at lade: hysteresen + ét målertrin (0,5 K)."""
+    return hysteresis + 0.5 if hysteresis > 0 else 0.0
+
+
 def _plan_deadlines(q: list[tuple[float, float]], nowts: float, storage_temp: float,
                     dl: list[tuple[float, float]], p: dict) -> list[WaterBlock]:
     loss, rate, kwhk = p["vand_afkoling"], p["vand_opvarmning"], p["vand_kwh_pr_k"]
     W, Tmax = p["vand_soegevindue"] * 3600, p["vand_max_temp"]
+    # VRC700 lader først, når beholderen er en hysterese under målet: mindre løft bliver aldrig til noget
+    lift = water_lift(p.get("vand_ladehysterese", 0))
     tc, Tc, out = nowts, storage_temp, []
     for D, Treq in sorted(dl):
         Tpred = Tc - loss * (D - tc) / 3600
@@ -464,14 +474,16 @@ def _plan_deadlines(q: list[tuple[float, float]], nowts: float, storage_temp: fl
             out.append(WaterBlock(int(D), 0, 0, Treq, 0, "ok"))
             continue
         best = None  # (cost, i, n, Tset, avg, Ts)
+        too_warm = False
         for i, (qt, _) in enumerate(q):
             s0 = max(qt, nowts)
             if s0 >= D - W and s0 >= tc - 60:
                 Ts = Tc - loss * (s0 - tc) / 3600
-                need = Treq + loss * (D - s0) / 3600 - Ts
+                need = max(Treq + loss * (D - s0) / 3600 - Ts, lift)
                 n = max(int(ceil(need / rate * 4)), 1)
                 e = qt + n * 900
-                Tset = Treq + loss * (D - e) / 3600
+                Tset = max(Treq + loss * (D - e) / 3600, Ts + lift)
+                too_warm |= Ts + lift > Tmax
                 if e <= D and i + n <= len(q) and Tset <= Tmax:
                     a = sum(pr for _, pr in q[i : i + n]) / n
                     c = a * (Tset - Ts) * (1 + 0.02 * (Tset - 45))
@@ -484,8 +496,11 @@ def _plan_deadlines(q: list[tuple[float, float]], nowts: float, storage_temp: fl
             T = max(int(ceil(Tset)), int(ceil(Treq)))
             out.append(WaterBlock(int(D), int(s0), int(e), T, round(a * (T - Ts) * kwhk, 2), "plan"))
             tc, Tc = e, T
+        elif too_warm and Tc + lift > Tmax:
+            # beholderen er så varm, at anlægget ikke kan lade uden at overskride vand_max_temp
+            out.append(WaterBlock(int(D), 0, 0, Treq, 0, "ok"))
         else:
-            T = min(int(ceil(Treq + 1)), int(Tmax))
+            T = min(int(ceil(max(Treq + 1, Tc + lift))), int(Tmax))
             e = nowts + max((T - Tpred) / rate, 0.25) * 3600
             out.append(WaterBlock(int(D), int(nowts), int(e), T, 0, "nu"))
             tc, Tc = e, T

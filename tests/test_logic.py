@@ -154,6 +154,25 @@ class T(unittest.TestCase):
         plan = L.water_plan(s2, NOW, 20, [(13, 0, 55)], P)
         self.assertEqual(plan[0].status, "nu")
 
+    def test_water_plan_respects_charge_hysteresis(self):
+        """VRC700 lader kun, når beholderen er mindst en hysterese under målet (29/12: 44 °C mod mål 46 °C)."""
+        s = day([2.0] * 48)
+        p = {**P, "vand_ladehysterese": 5, "vand_max_temp": 55}
+        dl = [(NOW + timedelta(hours=1)).hour, 0, 45]
+        old = L.water_plan(s, NOW, 44, [tuple(dl)], P)[0]
+        self.assertLess(old.target - 44, 5)                       # sådan blev opladningen aldrig til noget
+        b = L.water_plan(s, NOW, 44, [tuple(dl)], p)[0]
+        self.assertEqual(b.status, "plan")
+        self.assertGreaterEqual(b.target - 44, 5)
+        self.assertLessEqual(b.target, 55)
+        # stort løft i forvejen: uændret
+        self.assertEqual(L.water_plan(s, NOW, 30, [(23, 0, 50)], P), L.water_plan(s, NOW, 30, [(23, 0, 50)], p))
+        # varm nok: stadig ingen opladning
+        self.assertEqual(L.water_plan(s, NOW, 52, [tuple(dl)], p)[0].status, "ok")
+        # for varm til at kunne lade uden at overskride maks: ingen opladning, der alligevel ikke starter
+        self.assertEqual(L.water_plan(s, NOW, 52, [(dl[0], 0, 54)], p)[0].status, "ok")
+        self.assertEqual(L.water_lift(0), 0)
+
     def test_cheapest_block(self):
         s = day([2.0] * 12 + [1.0] * 2 + [0.1] * 3 + [2.0] * 7)
         self.assertEqual(L.cheapest_block(s, NOW, 2), NOW + timedelta(hours=2))
@@ -175,6 +194,11 @@ class TestGentle(unittest.TestCase):
         self.assertEqual(L.soften(23, 21, 0.5, 0.5), 22)
         self.assertEqual(L.soften(19, 21, 0.4, 0.5), 20.5)
         self.assertEqual(L.soften(55, 50, 0.25, 1), 51)
+        # planens skift på 1 K må ikke halveres af afrundingen sidst i indkøringen
+        self.assertEqual(L.soften(21, 20, 0.92, 0.5), 20.5)
+        self.assertEqual(L.soften(21, 20, 0.92, 0.5, nearest=True), 21)
+        self.assertEqual(L.soften(18, 20, 0.92, 0.5, nearest=True), 18)
+        self.assertEqual(L.soften(21, 20, 0.0, 0.5, nearest=True), 20)
 
     def test_limit_step(self):
         now = datetime(2026, 1, 1, 12, 0)

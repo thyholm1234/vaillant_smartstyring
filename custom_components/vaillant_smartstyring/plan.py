@@ -25,6 +25,7 @@ except ImportError:      # køres uden for pakken (tests/værktøj)
     import house
 
 VIOLATION_PENALTY = 50.0   # kr pr. K uden for båndet (blød grænse så planen altid findes)
+OVER_WEIGHT = 0.25         # komfortstraf over basis i forhold til under (kun med ``Actuator``): billig varme må lagres
 LOAD_SLOPE = 0.2           # relativt COP-tab pr. enhed last over knækket (a priori; læres pr. anlæg)
 LOAD_KNEE = 0.45           # last (Q/qmax) hvor COP er højest; derover stiger fremløb og COP falder
 
@@ -83,6 +84,11 @@ class PlanStep:
     need: float
     xm_end: float = 0.0   # kun 2-knude-modellen: massens afvigelse ved timens slut
     shift: float | None = None   # kun med ``Actuator``: forskydning af VRC700's rummål [K]
+
+
+def _discomfort(x: float, act: Actuator | None) -> float:
+    """x², men mildere over basis, når planen flytter rummålet: der må gerne lagres billig varme før dyre timer."""
+    return x * x * (OVER_WEIGHT if act is not None and x > 0 else 1.0)
 
 
 def _interp(v: list[float], pos: float) -> float:
@@ -157,7 +163,7 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
         h = hours[k]
         lk, hk, ck = hb[k]
         opts = fixed[k] if fixed else _options(h, qmin, qmax, nq, load_slope, load_knee, None, h.need + a * x)
-        base = ck * x * x
+        base = ck * _discomfort(x, act)
         best, bo = float("inf"), opts[0]
         for o in opts:
             q = o[0]
@@ -237,7 +243,7 @@ def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: floa
             c += _bilinear(vn, nm, na, (a1 - lo) / step, (m1 - mlo) / step)
             if c < best:
                 best, bo, ba, bm = c, o, a1, m1
-        return best + comfort * xa * xa, bo, ba, bm
+        return best + comfort * _discomfort(xa, act), bo, ba, bm
 
     for k in range(N - 1, -1, -1):
         V[k] = [choose(k, xa, xm)[0] for xa in xa_g for xm in xm_g]
