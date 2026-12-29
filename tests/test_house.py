@@ -103,6 +103,21 @@ class FitTests(unittest.TestCase):
         holes = [{**r, "q": None} if r["i"] % 24 == 2 else r for r in rows]
         self.assertEqual(H.fit_capacity(holes, 0.3, 4.5), (4.5, 0))
 
+    def test_daily_airing_does_not_shrink_or_stop_the_capacity(self):
+        rnd, x, u, rows = random.Random(5), 0.0, 0.0, []
+        for i in range(20 * 24):
+            u = rnd.choice((-1.1, 0.0, 1.1)) if i % 4 == 0 else u
+            air = i % 24 == 19
+            rows.append({"i": i, "q": 4.5 + u, "need": 4.5, "x": x - (0.6 if air else 0), **({"air": 1} if air else {})})
+            x += (u - 0.3 * x) / 9.0 - (0.5 if air else 0.0)
+        with_air = H.fit_capacity(rows, 0.3, 4.5)
+        blind = H.fit_capacity([{k: v for k, v in r.items() if k != "air"} for r in rows], 0.3, 4.5)
+        self.assertAlmostEqual(with_air[0], 9.0, delta=1.5)
+        self.assertGreater(with_air[1], 30)
+        self.assertLess(abs(with_air[0] - 9.0), abs(blind[0] - 9.0))
+        self.assertTrue(H.windows(rows))
+        self.assertLess(len(H.windows(rows)), len(H.windows([{k: v for k, v in r.items() if k != "air"} for r in rows])))
+
     def test_capacity_falls_back_to_the_setting(self):
         self.assertEqual(H.fit_capacity(shift_rows(8.0, 0.55, n=30), 0.3, 6.0)[0], 6.0)
         flat = [{**r, "x": 0.0} for r in shift_rows(8.0, 0.55)]          # rumføler der står stille

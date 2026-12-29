@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from math import ceil, exp
+from math import ceil, exp, log
 
 LEVELS = ("billig", "forvarm", "normal", "dyr")
 
@@ -289,6 +289,50 @@ def room_correction(corr: float, room: float, target: float, base: float) -> flo
     elif room < min(target, base) - CORR_BAND:
         corr += CORR_STEP
     return min(max(corr, CORR_LIMITS[0]), CORR_LIMITS[1])
+
+
+class Airing:
+    """Genkender en udluftning og holder temperaturen fra før, mens luften i huset bliver varm igen.
+
+    Åbne vinduer køler luften hurtigt, men vægge og møbler er stadig varme, og en god del af faldet kommer af sig
+    selv. Falder huset ``DROP`` under det seneste kvarters midterværdi (som en enkelt skæv måling ikke flytter),
+    regnes der videre med den værdi i højst ``HOLD``. Kommer huset under ``floor``, bruges målingen straks.
+    """
+    DROP = 0.5                      # K; opvarmning og afkøling flytter huset højst ca. 0,1 K på et kvarter
+    WINDOW = 15 * 60
+    HOLD = 45 * 60
+    REST = 60 * 60                  # efter en udluftning: så længe går der, før en ny kan begynde
+    SPACING = 30                    # s mellem gemte målinger, så hyppige opdateringer ikke fylder kvarteret
+
+    def __init__(self) -> None:
+        self.samples: list[tuple[float, float]] = []
+        self.held: float | None = None
+        self.since = float("-inf")
+
+    @property
+    def active(self) -> bool:
+        return self.held is not None
+
+    def observe(self, ts: float, temp: float | None, floor: float) -> float | None:
+        """Temperaturen, der skal styres efter."""
+        if temp is None:
+            self.held = None        # ingen måling: heller ingen gammel værdi
+            self.samples = []
+            return None
+        if self.held is not None:
+            if ts - self.since < self.HOLD and temp >= floor and temp < self.held - 0.1:
+                return self.held
+            self.held, self.samples = None, []
+        self.samples = [s for s in self.samples if ts - s[0] <= self.WINDOW]
+        if self.samples and self.samples[-1][0] - self.samples[0][0] >= self.WINDOW / 3 \
+                and ts - self.since >= self.HOLD + self.REST and temp >= floor:
+            mid = sorted(t for _ts, t in self.samples)[len(self.samples) // 2]
+            if mid - temp >= self.DROP:
+                self.held, self.since = mid, ts
+                return mid
+        if not self.samples or ts - self.samples[-1][0] >= self.SPACING:
+            self.samples.append((ts, temp))
+        return temp
 
 
 BIAS_HOURS = 24.0               # midlingstid for planens fejl
@@ -734,6 +778,29 @@ def away_room_target(planned: float, q: float, away_temp: float, max_temp: float
     if q < q_min:
         return away_temp
     return min(max(_half(planned), away_temp), max_temp)
+
+
+AWAY_UP = 5.0          # K: så meget må rummålet hæves over basis for at varme et koldt, tomt hus op
+
+
+def away_low(target: float, corr: float, room: float | None, away_temp: float) -> float:
+    """Rummål der holder fraværstemperaturen: med rumkorrektionen, ellers bliver huset for varmt.
+
+    Kun når rumføleren viser, at huset ikke er for koldt; ellers skrives fraværstemperaturen selv.
+    """
+    if room is None or corr >= 0 or room < away_temp - 0.3:
+        return target
+    return _half(target + corr)
+
+
+def reheat_by_target(x0: float, x1: float, up: float, cap: float, gain: float) -> float:
+    """Timer til at hæve huset fra ``x0`` til ``x1`` (K fra basis) med rummålet ``up`` K over basis, +25 %.
+
+    Huset nærmer sig målet eksponentielt: jo varmere det bliver, jo mindre varme giver radiatorerne ekstra.
+    """
+    if x1 <= x0:
+        return 0.0
+    return round(cap / gain * log((up - x0) / max(up - x1, 0.25)) * 1.25 + 0.5, 1)
 
 
 def reheat_hours(delta_k: float, cap: float, a: float, qmax: float, t_in: float, t_out: float) -> float:

@@ -48,8 +48,8 @@ def simulate(phi, gam, xa: float, xm: float, us: list[float]) -> list[float]:
     return out
 
 
-def windows(rows: list[dict], length: int = WINDOW, stride: int = STRIDE) -> list[tuple[list[float], list[float]]]:
-    """(målt xa [længde+1], u [længde]) af sammenhængende timer med både varmetal og rumtemperatur."""
+def _runs(rows: list[dict], length: int, stride: int) -> list[list[dict]]:
+    """Sammenhængende timer (længde+1) med både varmetal og rumtemperatur."""
     ok = {r["i"]: r for r in rows if r.get("q") is not None and r.get("x") is not None and r.get("need") is not None}
     out = []
     for i0 in sorted(ok):
@@ -58,8 +58,14 @@ def windows(rows: list[dict], length: int = WINDOW, stride: int = STRIDE) -> lis
         seq = [ok.get(i0 + k) for k in range(length + 1)]
         if any(s is None for s in seq):
             continue
-        out.append(([s["x"] for s in seq], [seq[k]["q"] - seq[k]["need"] for k in range(length)]))
+        out.append(seq)
     return out
+
+
+def windows(rows: list[dict], length: int = WINDOW, stride: int = STRIDE) -> list[tuple[list[float], list[float]]]:
+    """(målt xa [længde+1], u [længde]) af perioder uden udluftning."""
+    return [([s["x"] for s in seq], [r["q"] - r["need"] for r in seq[:-1]])
+            for seq in _runs(rows, length, stride) if not any(s.get("air") for s in seq)]
 
 
 def _sse(wins, step) -> float:
@@ -133,12 +139,16 @@ def fit_capacity(rows: list[dict], a: float, prior: float) -> tuple[float, int]:
     uden deres rette linje. Et varmebehov, der rammer jævnt skævt hele døgnet, bliver til en ret linje og tæller
     derfor ikke med; ellers ville det ligne et for lille varmelager. Skønnet trækkes mod ``prior`` (indstillingen),
     efter hvor enige perioderne er, og holdes inden for 0,5-3 gange den.
+    Timer med udluftning (``air``) klippes ud: varmen gik ud ad vinduet og kom ikke fra lageret. Resten af
+    døgnet bruges stadig, ellers ville daglig udluftning stoppe læringen.
     """
     pts = []
-    for xs, us in windows(rows, CAP_SPAN, CAP_STRIDE):
-        s = [0.0]
-        for u, x in zip(us, xs):
-            s.append(s[-1] + u - a * x)
+    for seq in _runs(rows, CAP_SPAN, CAP_STRIDE):
+        xs, s = [0.0], [0.0]
+        for r, after in zip(seq, seq[1:]):
+            air = r.get("air") or after.get("air")
+            xs.append(xs[-1] + (0.0 if air else after["x"] - r["x"]))
+            s.append(s[-1] + (0.0 if air else r["q"] - r["need"] - a * r["x"]))
         dx, ds = _detrend(xs), _detrend(s)
         pts.append((sum(x * x for x in dx), sum(x * y for x, y in zip(dx, ds))))
     n = len(pts)

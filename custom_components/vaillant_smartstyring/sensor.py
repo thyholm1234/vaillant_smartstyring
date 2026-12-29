@@ -293,7 +293,7 @@ class VPlan(VaillantEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         pl = (self.coordinator.data or {}).get("plan") or {}
-        return {"timeline": pl.get("timeline") or [], "aktiv": pl.get("aktiv"),
+        return {"timeline": pl.get("timeline") or [], "aktiv": pl.get("aktiv"), "udluftning": pl.get("udluftning"),
                 "base_dag": self.coordinator.p["rum_dag_basis"],
                 "min": self.coordinator.p["min_rumtemp"], "max": self.coordinator.p["max_rumtemp"]}
 

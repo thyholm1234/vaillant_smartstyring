@@ -200,6 +200,21 @@ class AwayPlanTests(unittest.TestCase):
         f = P.plan(hs, -0.5, bounds=free, **{**KW, "lo": -1.5})
         self.assertLess(cost(s) - cost(f), 1.0)                    # koster højst få øre/kroner mere
 
+    def test_reheat_through_the_room_target_is_warm_in_time(self):
+        """Med rummålet som håndtag kan planen kun regne med den varme, målet giver, og må begynde før."""
+        home, act = NOW + timedelta(hours=34), P.Actuator(0.55, 6.0, up=5.0, room=0.25)
+        self.assertEqual((min(act.shifts()), max(act.shifts())), (-6.0, 5.0))
+        hs = hours([1.0] * 40, need=4.0)
+        b = self.L.away_bounds([h.start for h in hs], [20.0] * 40, home, 14.0, -1.0, 1.0, 0.4, arrival_drop=1.0)
+        kw = dict(lo=-1.0, hi=1.0, cap=4.5, a=0.3, qmax=9.0, bounds=b)
+        s, free = P.plan(hs, 0.0, act=act, **kw), P.plan(hs, 0.0, **kw)
+        for x in s:
+            self.assertLessEqual(x.q, 4.0 + 0.55 * 5 + 0.25 * 6 + 1e-6)
+        self.assertLess(min(x.x_end for x in s), -5.0)
+        self.assertGreaterEqual(s[33].x_end, -1.05)                       # varm ved hjemkomst
+        start = [next(i for i in range(32, 0, -1) if p[i].x_end < -5.0) for p in (s, free)]
+        self.assertLessEqual(start[0], start[1])
+
     def test_no_bounds_unchanged(self):
         a = P.plan(hours([1.0, 2.0, 0.5] * 8), 0.0, **KW)
         b = P.plan(hours([1.0, 2.0, 0.5] * 8), 0.0, bounds=None, **KW)

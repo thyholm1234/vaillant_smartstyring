@@ -360,6 +360,45 @@ class AwaySavingsTests(unittest.TestCase):
     def test_empty(self):
         self.assertIsNone(L.away_savings([], **self.KW))
 
+    def _air(self, temps, floor=19.0, air=None):
+        air = air or L.Airing()
+        return [air.observe(60.0 * i, t, floor) for i, t in enumerate(temps)], air
+
+    def test_airing_holds_the_temperature_from_before(self):
+        drop = [20.55] * 15 + [20.3, 20.0, 19.84, 19.6, 19.3, 19.2]
+        out, air = self._air(drop + [19.2] * 60)
+        self.assertEqual(out[16], 20.55)                                   # 0,55 K under: holdt
+        self.assertTrue(all(v == 20.55 for v in out[16:61]))
+        self.assertEqual(out[61:], [19.2] * (len(out) - 61))               # efter 45 min. bruges målingen
+        self.assertFalse(air.active)
+
+    def test_airing_ends_when_warm_again_or_below_the_floor(self):
+        out, _ = self._air([20.5] * 15 + [19.8, 19.6, 20.1, 20.45, 20.3])
+        self.assertEqual(out[15:], [20.5, 20.5, 20.5, 20.45, 20.3])
+        out, air = self._air([20.5] * 15 + [19.8, 18.9, 18.9])
+        self.assertEqual(out[15:], [20.5, 18.9, 18.9])
+        self.assertFalse(air.active)
+
+    def test_airing_is_not_seen_in_normal_cooling_or_a_missing_sensor(self):
+        temps = [21.0 - 0.01 * i for i in range(180)]                      # 0,6 K i timen
+        self.assertEqual(self._air(temps)[0], temps)
+        out, air = self._air([20.5] * 15 + [19.8, None, 19.8])
+        self.assertEqual(out[15:], [20.5, None, 19.8])
+        one = [20.5] * 7 + [21.3] + [20.5] * 10                            # én skæv måling opad
+        self.assertEqual(self._air(one)[0], one)
+
+    def test_away_low_uses_the_room_correction(self):
+        self.assertEqual(L.away_low(14.0, -3.0, 18.0, 14.0), 11.0)        # VRC700 giver for meget: bed om mindre
+        self.assertEqual(L.away_low(14.0, -3.0, 13.5, 14.0), 14.0)        # for koldt: ingen sænkning
+        self.assertEqual(L.away_low(14.0, -3.0, None, 14.0), 14.0)        # ingen føler: ingen sænkning
+        self.assertEqual(L.away_low(14.0, 0.5, 18.0, 14.0), 14.0)
+
+    def test_reheat_by_target(self):
+        self.assertEqual(L.reheat_by_target(-1.0, -1.0, 5.0, 4.5, 0.55), 0.0)
+        a, b = (L.reheat_by_target(-6.0, -1.0, 5.0, cap, 0.55) for cap in (4.5, 9.0))
+        self.assertTrue(5 < a < 8 and 1.8 * a < b < 2 * a)
+        self.assertTrue(L.reheat_by_target(-6.0, -1.0, -1.0, 4.5, 0.55) < 60)     # mål lig ankomst: endeligt
+
     def test_away_room_target(self):
         self.assertEqual(L.away_room_target(17.49, 0.0, 15.0, 24), 15.0)     # køler frit: skriv fraværstemp.
         self.assertEqual(L.away_room_target(17.49, 0.2, 15.0, 24), 15.0)

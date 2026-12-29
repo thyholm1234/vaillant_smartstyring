@@ -63,11 +63,14 @@ class Actuator:
     max_shift: float            # største forskydning op/ned [K]
     step: float = 0.5           # VRC700's opløsning; giver ikke flere ændringer af rummålet end hele K
     cop_per_kw: float = 0.075   # relativt COP-tab pr. ekstra kW (højere fremløb)
+    up: float | None = None     # største forskydning op, når den ikke er den samme som ned (fravær)
+    room: float = 0.0           # kW mindre varme pr. K varmere hus ved samme mål (radiatorerne); tæller ved fravær
 
     def shifts(self) -> list[float]:
         """0 først og derefter voksende, så den mindste forskydning vinder, når prisen er ens."""
-        n = int(self.max_shift / self.step + 1e-9)
-        return [0.0] + [sign * i * self.step for i in range(1, n + 1) for sign in (-1, 1)]
+        down, up = (int(v / self.step + 1e-9) for v in (self.max_shift, self.max_shift if self.up is None else self.up))
+        return [0.0] + [sign * i * self.step for i in range(1, max(down, up) + 1)
+                        for sign, n in ((-1, down), (1, up)) if i <= n]
 
 
 @dataclass(frozen=True)
@@ -116,17 +119,17 @@ Option = tuple[float, float, "float | None"]     # (varme kWh, el kWh, forskydni
 
 
 def _options(h: PlanHour, qmin: float, qmax: float, nq: int, slope: float, knee: float,
-             act: Actuator | None, hold: float) -> list[Option]:
+             act: Actuator | None, hold: float, x: float = 0.0) -> list[Option]:
     """De valg planen har i en time. ``hold`` = varme der holder den nuværende temperatur (kun uden ``act``)."""
     cop = max(h.cop, 1.0)
     if act is not None:
         out: list[Option] = []
         seen: set[float] = set()
         for s in act.shifts():
-            q = min(max(h.need + act.gain * s, 0.0), qmax)
+            q = min(max(h.need + act.gain * s - act.room * x, 0.0), qmax)
             if q not in seen:             # klemt til 0 eller qmax: større forskydning gør ingen forskel
                 seen.add(q)
-                out.append((q, q / (cop * shift_factor(q, h.need, act.cop_per_kw)), s))
+                out.append((q, q / (cop * shift_factor(q + act.room * x, h.need, act.cop_per_kw)), s))
         return out
     qs = {0.0} | {qmin + (qmax - qmin) * i / nq for i in range(nq + 1)}
     if hold > 0:
@@ -172,13 +175,13 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
     cap = max(cap, 0.5)
     V = [[0.0] * n for _ in range(N + 1)]
     V[N] = [-cap * x * avg for x in xs]          # lagret varme er værd gns. varmepris
-    # med ``act`` afhænger valgene ikke af x og kan regnes ud én gang pr. time
-    fixed = [_options(h, qmin, qmax, nq, load_slope, load_knee, act, 0.0) for h in hours] if act else None
+    # med ``act`` afhænger valgene normalt ikke af x og kan regnes ud én gang pr. time
+    fixed = [_options(h, qmin, qmax, nq, load_slope, load_knee, act, 0.0) for h in hours] if act and not act.room else None
 
     def choose(k: int, x: float, held: float | None = None) -> tuple[float, Option]:
         h = hours[k]
         lk, hk, ck = hb[k]
-        opts = fixed[k] if fixed else _options(h, qmin, qmax, nq, load_slope, load_knee, None, h.need + a * x)
+        opts = fixed[k] if fixed else _options(h, qmin, qmax, nq, load_slope, load_knee, act, h.need + a * x, x)
         base = ck * _discomfort(x, act)
         best, bo = float("inf"), opts[0]
         same: tuple[float, Option] | None = None

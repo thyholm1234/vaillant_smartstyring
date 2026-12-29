@@ -613,6 +613,62 @@ async def test_room_target_waits_for_the_sensor_after_a_restart(hass, mqtt_mock)
     assert coord._startup_hold("normal", None) is None
 
 
+async def test_airing_is_held_in_the_plan_and_marked_in_the_history(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    coord.p.update(min_rumtemp=19, max_rumtemp=22)
+    now = dt_util.now().timestamp()
+    coord._air.samples = [(now - 60 * k, 20.6) for k in range(10, 0, -1)]
+    hass.states.async_set(ROOM, "19.6")
+    with patch("asyncio.sleep", _fast), patch.object(coord, "_make_plan", wraps=coord._make_plan) as plan:
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        assert plan.call_args.args[3] == 20.6
+        assert coord.data["plan"]["udluftning"] and hass.states.get("sensor.vp_plan").attributes["udluftning"]
+        hass.states.async_set(ROOM, "18.5")                                  # under den nedre grænse: målingen gælder
+        coord.p["nat_min_fald"] = 0
+        await coord.async_refresh()
+        assert plan.call_args.args[3] == 18.5 and not coord.data["plan"]["udluftning"]
+    # timen mærkes, den målte temperatur gemmes, og planens fejl tælles ikke
+    coord.history, coord._hour, coord._learn_ts = [], type(coord._hour)(), None
+    coord._air.held = 20.6
+    b = {"kompressor": True, "varmeeffekt": 4.0, "varmeeffekt_rum": 4.0, "maalt": True}
+    start = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    bias = coord.plan_bias
+    coord._pred_prev = {"i": int(start.timestamp() // 3600), "temp": 20.6, "shift": 0.0, "gain": 0.55, "cap": 4.5}
+    for k in range(14):
+        coord._learn({}, b, start + timedelta(minutes=5 * k), 5.0, 19.6, {"price": 1.0})
+    assert coord.history[-1]["air"] == 1 and coord.history[-1]["t"] == pytest.approx(19.6)
+    assert coord.plan_bias == bias
+
+
+async def test_away_uses_the_room_correction_and_the_target_as_lever(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    hass.states.async_set(ROOM, "18.0")
+    coord.p.update(rum_dag_basis=20.0, rum_nat_basis=20.0, ude_min_rumtemp=14.0, min_rumtemp=19, max_rumtemp=21)
+    coord.room_corr, coord.room_corr_at = -3.0, dt_util.now()
+    with patch("asyncio.sleep", _fast):
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
+        await coord.async_refresh()
+        assert coord.data["state"] == "ude"
+        assert (coord.data["target_day"], coord.data["target_night"]) == (11.0, 11.0)
+        hass.states.async_set(ROOM, "13.5")                                  # koldere end fraværstemperaturen
+        await coord.async_refresh()
+        assert coord.data["target_day"] == 14.0
+        hass.states.async_set(ROOM, "unavailable")
+        await coord.async_refresh()
+        assert coord.data["target_day"] == 14.0
+        # hjemkomst om lidt: rummålet hæves mere end til ankomsttemperaturen, så varmen kan nå frem
+        hass.states.async_set(ROOM, "14.0")
+        await hass.services.async_call("datetime", "set_value", {
+            "entity_id": "datetime.vp_hjemkomst", "datetime": (dt_util.now() + timedelta(hours=3)).isoformat()}, blocking=True)
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+    step = coord.plan_steps[0]
+    assert step.shift is not None and step.shift > 0
+    assert coord.data["target_day"] == logic._half(20.0 + step.shift - 3.0) <= 22.0
+    assert coord.room_corr == -3.0                                           # der læres ikke af fravær
+
+
 async def test_night_drop_lowers_only_the_night_minimum(hass, mqtt_mock):
     coord = await _start(hass, _entry_with_room_sensor(hass))
     await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_nat_min_fald", "value": 1},

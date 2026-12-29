@@ -5,6 +5,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Coroutine
+from dataclasses import replace
 from datetime import datetime, timedelta
 from math import isfinite
 from typing import Any
@@ -133,6 +134,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pred: dict | None = None            # planens forventning til timens slut …
         self._pred_prev: dict | None = None       # … og til den netop afsluttede time
         self.plan_bias = 0.0                      # middel af målt − planlagt temperatur pr. time [K]
+        self._air = logic.Airing()                # udluftning: hold temperaturen fra før, mens luften bliver varm igen
         self._hour_done = False                   # en time er afsluttet: efterbetragtning og tilpasning venter
         self._was_hwc = False
         self._off_now: float = 0.0
@@ -451,6 +453,18 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return _num(self.hass, self.e("z1roomtemp")) if self.sw["brug_vrc_rumfoeler"] else None
 
+    def _room_control(self, now: datetime) -> float | None:
+        """Husets temperatur til styringen; under en udluftning den fra før (se ``logic.Airing``)."""
+        room = self._room_measured()
+        if not self.room_sensor:
+            return room
+        p, was = self.p, self._air.active
+        floor = p["ude_min_rumtemp"] if self.sw["ude"] else p["min_rumtemp"] - self._night_drop(now)
+        used = self._air.observe(now.timestamp(), room, floor)
+        if self._air.active and not was:
+            _LOGGER.info("Udluftning: huset faldt fra %.2f til %.2f °C; planen regner videre med %.2f", used, room, used)
+        return used
+
     def _effective(self, t_in: float, t_out: float, wind: float, cloud: float | None, when: datetime) -> float:
         """Udetemperatur korrigeret for sol og vind (vægtet efter hvor sikker modellen er)."""
         sun = learning.solar_index(
@@ -489,7 +503,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "q": b["varmeeffekt_rum"] if b["maalt"] else None, "to": outside, "need": need, "cope": cope, "w": wind, "s": sun, "hwc": float(hwc_heat),
             "sp": None if self.nibe else x.get("z1day" if self._is_day(now) else "z1night"),
             # er der valgt en rumføler, er den det eneste mål for husets temperatur: mangler den, læres der ikke
-            "tin": room if room is not None or self.room_sensor else self._tin_set(now), "tset": self._tin_set(now), "room": room, **(extra or {})})
+            "tin": room if room is not None or self.room_sensor else self._tin_set(now), "tset": self._tin_set(now), "room": room, "air": float(self._air.active), **(extra or {})})
         if not done or prev_key is None:
             return
         idx = int(prev_key)
@@ -517,6 +531,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                              "sp": round(d["sp"], 2) if d.get("sp") is not None else None,
                              "to": round(d["to"], 1) if d.get("to") is not None else None,
                              "x": round(d["room"] - d["tset"], 2) if d.get("room") is not None else None,
+                             **({"air": 1} if d.get("air") else {}),        # udluftning i timen
                              # til den natlige læring på hele døgn: al rumvarme (0 under varmt vand), inde, vind og sol
                              **{k: round(d[v], 3) if d.get(v) is not None else None
                                 for k, v in (("qr", "q"), ("t", "tin"), ("w", "w"), ("s", "s"))}})
@@ -526,7 +541,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _observe_plan_error(self, idx: int, d: dict, now: datetime, room: float | None) -> None:
         """Middel af (målt − planlagt) temperatur efter hver time, hvor planen styrede (se ``logic.correct_by_plan``)."""
         pr, self._pred_prev = self._pred_prev, None
-        if not pr or pr["i"] != idx or room is None or d.get("hwc", 0) > 0.15 or d.get("coverage", 0) < 0.9:
+        if not pr or pr["i"] != idx or room is None or d.get("hwc", 0) > 0.15 or d.get("coverage", 0) < 0.9 or d.get("air"):
             return
         # målet kan være flyttet mindre end planlagt (små skridt, indkøring): ret forventningen for det
         expect = pr["temp"] + pr["gain"] * (d.get("off", 0.0) - pr["shift"]) / pr["cap"]
@@ -677,9 +692,13 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         pp = self._plan_params()
         bounds = None
         if away is not None:      # fravær: lav bund og ingen komfortstraf indtil hjemkomst (1-knude-planen)
-            win = timedelta(hours=max(6.0, 2 * logic.reheat_hours(
+            hrs = logic.reheat_hours(
                 p["rum_dag_basis"] - p["fravaer_ankomst_under"] - away[1], pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
-                min((logic.temp_at(temps, h.start) for h in hours), default=outside))))
+                min((logic.temp_at(temps, h.start) for h in hours), default=outside))
+            if room is not None and (lever := self._actuator()):     # rummålet kan ikke give al pumpens varme
+                hrs = max(hrs, logic.reheat_by_target(away[1] - p["rum_dag_basis"], -p["fravaer_ankomst_under"],
+                                                      logic.AWAY_UP, pp["cap"], lever.gain))
+            win = timedelta(hours=max(6.0, 2 * hrs))
             bounds = logic.away_bounds([h.start for h in hours], [p["rum_dag_basis"]] * len(hours),
                                        away[0], away[1], pp["lo"], pp["hi"], pp["comfort"], reheat_window=win,
                                        arrival_drop=p["fravaer_ankomst_under"])
@@ -688,7 +707,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         xm0 = x0
         if rc and self._plan_xm0 is not None:
             xm0 = self._plan_xm0 + 0.5 * (x0 - self._plan_x0)
-        act = self._actuator() if (room is not None and bounds is None) else None
+        act = self._actuator() if room is not None else None
+        if act and bounds is not None:
+            act = replace(act, max_shift=max(p["rum_dag_basis"] - away[1], 0.0), up=logic.AWAY_UP,
+                          room=round(max(act.gain - pp["a"], 0.0), 3))
         drops = [self._night_drop_hour(h.start) for h in hours] if bounds is None else None
         # forskydningen, der gælder nu: planen skifter kun, når det er pengene værd
         last = self.plan_steps[0] if self.plan_steps else None
@@ -979,7 +1001,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         x = self._raw()
         outside = _num(hass, self.raw_entity("outside"))
         outside_b = outside if self.nibe else _num(hass, f"sensor.{self.ep}_broadcast_outsidetemp", outside)
-        room = self._room_measured()
+        room = self._room_control(now)
         status = x.get("status") or ""
         if self._seed and ebus_ok:
             self._seed_basis()
@@ -1031,6 +1053,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         t_dag = logic.room_target(state, p["rum_dag_basis"], room, pn)
         t_nat = logic.room_target(state, p["rum_nat_basis"], room, pn)
 
+        corr = self.room_corr if self._corr_active() else 0.0
+        if state == "ude":
+            t_dag, t_nat = (logic.away_low(t, corr, room, p["ude_min_rumtemp"]) for t in (t_dag, t_nat))
+
         # MPC: planlagt rumtemperatur erstatter de faste tillæg/fradrag (beskyttelser vinder altid)
         steps: list[mpc.PlanStep] = []
         plan_off = None
@@ -1045,12 +1071,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._plan_hour = hour_key
                 self._pred_prev, self._pred = self._pred, None
             away_arg = (home_at, p["ude_min_rumtemp"]) if (state == "ude" and home_at) else None
-            steps = await self._make_plan(now, raw_slots, outside_now, self._room_measured(), away_arg)
+            steps = await self._make_plan(now, raw_slots, outside_now, room, away_arg)
             got = self._plan_offset(now) if steps else None
             if got and away_arg:      # planen er regnet mod dagbasis: samme mål dag og nat
                 plan_off = got[0]
-                t_dag = t_nat = logic.away_room_target(p["rum_dag_basis"] + plan_off, got[1].q, t_dag,
-                                                       p["max_rumtemp"])
+                if got[1].shift is not None:      # rummålet, der giver den planlagte varme; aldrig under fraværets
+                    t_dag = t_nat = max(logic._half(p["rum_dag_basis"] + got[1].shift + corr), t_dag)
+                else:
+                    t_dag = t_nat = logic.away_room_target(p["rum_dag_basis"] + plan_off, got[1].q, t_dag,
+                                                           p["max_rumtemp"])
             elif got and state in logic.LEVELS and prot == "ok":
                 plan_off = got[0]
                 pp = self._plan_params()
@@ -1079,7 +1108,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._slew = {}                    # næste trin regnes fra det, anlægget står på
             self._off_now = t_dag - self.room_corr - p["rum_dag_basis"]
         else:
-            self._off_now = (t_dag - p["rum_dag_basis"]) if plan_off is not None else 0.0
+            self._off_now = (t_dag - p["rum_dag_basis"] - (corr if state == "ude" else 0.0)) if plan_off is not None else 0.0
             t_dag, t_nat = self._correct_room(now, state, prot, room, t_dag, t_nat)
 
         deadlines = []
@@ -1099,7 +1128,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                    room=room, left_min=left, p=pn),
             "target_day": t_dag, "target_night": t_nat, "target_water": t_vand,
             "rum_korrektion": self.room_corr if self._corr_active() else 0.0,
-            "plan": {**self._plan_outputs(steps, plan_off, now),
+            "plan": {**self._plan_outputs(steps, plan_off, now), "udluftning": self._air.active,
                      "status": self._plan_status(now, steps, plan_off, room, ebus_ok, raw_slots)},
             "next_dear": nd[0] if nd else None, "next_dear_avg": round(nd[1], 3) if nd else None,
             "forvarm_ratio": ratio or None, "forecast_min": self.forecast_min,
@@ -1346,6 +1375,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         arrive = p["rum_dag_basis"] - p["fravaer_ankomst_under"]
         hrs = logic.reheat_hours(arrive - fr, pp["cap"], pp["a"], pp["qmax"], p["rum_dag_basis"],
                                  outside if outside is not None else 0.0)
+        if (lever := self._actuator()):
+            hrs = max(hrs, logic.reheat_by_target(fr - p["rum_dag_basis"], arrive - p["rum_dag_basis"],
+                                                  arrive - p["rum_dag_basis"] - self.room_corr, pp["cap"], lever.gain))
         info["reheat_at"] = home_at - logic.ARRIVAL_LEAD - timedelta(hours=hrs)
         if now >= info["reheat_at"]:              # som planen: op på ankomsttemperaturen (også om natten)
             t_dag = max(t_dag, logic._half(arrive))
