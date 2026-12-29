@@ -72,7 +72,7 @@ class ActuatorTests(unittest.TestCase):
 
     def test_only_reachable_heat_is_planned(self):
         for s in P.plan(hours(self.PR), 0.0, act=self.ACT, **KW):
-            self.assertIn(s.shift, (-2.0, -1.0, 0.0, 1.0, 2.0))
+            self.assertIn(s.shift, [i / 2 for i in range(-4, 5)])            # VRC700's opløsning er 0,5 K
             self.assertAlmostEqual(s.q, 3.0 + 0.55 * s.shift, places=2)
 
     def test_lowers_in_the_expensive_hours_and_raises_before(self):

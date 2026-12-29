@@ -61,7 +61,7 @@ class Actuator:
     """Hvad en forskydning af VRC700's rummål gør ved varmen (målt på anlægget, se ``house.fit_gain``)."""
     gain: float                 # kW varme pr. K højere mål
     max_shift: float            # største forskydning op/ned [K]
-    step: float = 1.0           # hele K giver halvt så mange ændringer som 0,5 K og samme besparelse
+    step: float = 0.5           # VRC700's opløsning; giver ikke flere ændringer af rummålet end hele K
     cop_per_kw: float = 0.075   # relativt COP-tab pr. ekstra kW (højere fremløb)
 
     def shifts(self) -> list[float]:
