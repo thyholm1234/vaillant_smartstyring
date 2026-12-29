@@ -27,14 +27,18 @@ COP i kvarteret beregnes af en Carnot-model kalibreret til typeskiltet (4,1 ved 
 ## Optimeret rumplan (MPC) og backtest
 Hver kvarter beregnes en **plan for de næste op til 48 timer** (dynamisk programmering, ~0,1 s). Planen vælger time for time, hvor meget varme der skal produceres, så rumtemperaturen holder sig i komfortbåndet (`VP min/max rumtemp`) til lavest mulig pris:
 
-`pris = (elpris + kWh-straf) · varme / COP  +  komfortstraf · (afvigelse fra basis)²`
+`pris = (elpris + kWh-straf) · varme / COP`
+
+**Komfortbåndet er frit rum:** når planen flytter VRC700's rummål, koster det ingen straf at være hvor som helst mellem `VP min rumtemp` og `VP max rumtemp`. Uden prisforskelle glider huset derfor mod min, så sæt min til det køligste, du vil acceptere. (Uden rumføler og på NIBE lægges `komfortstraf · (afvigelse fra basis)²` stadig til.)
 
 COP kommer fra den lærte model, husets varmebehov (inkl. sol og vind) fra den lærte varmebehovsmodel, og husets varmekapacitet fra `VP plan husets varmekapacitet` (med rumføler justeret efter målingerne over halve døgn; indstillingen er udgangspunktet). **Med rumføler (ebusd)** er VRC700's rummål planens håndtag: den vælger time for time, hvor mange hele grader målet skal flyttes fra basis (højst `VP plan max forskydning`, standard 2 K), ud fra hvor meget varme en grad giver på dit anlæg (`VP læring varme pr. K rummål`, lært af historikken). Målet kan derfor kortvarigt være fx 22,5 °C, selvom huset kun skal være 20,5 °C; `VP min/max rumtemp` gælder den *målte* temperatur. Sæt `VP plan max forskydning` til 0 for den gamle opførsel.
 **Uden rumføler og på NIBE** skrives den planlagte rumtemperatur som måltemperatur (afrundet til 0,5 °C).
 
 `VP plan status` viser, om planen styrer, og hvad der eventuelt mangler (priser, rumføler, prognose, forbindelse). Beskyttelser (failsafe, bagud, kulde), pause og fravær har altid forrang (under fravær med hjemkomst bruges planen til genopvarmningen, se nedenfor). Slå planen fra med `VP optimeret rumplan (MPC)` for at gå tilbage til de faste tillæg/fradrag.
-Når planen flytter VRC700's rummål, vejer straffen kun en fjerdedel *over* basis, så der gerne må lagres billig varme før dyre timer.
-Justér med `VP plan komfortstraf` (højere = mere stabil temperatur), `VP plan kWh-straf` og min/max varmeeffekt.
+**Natsænkning af kun den nedre grænse:** `VP nat lavere min` (K, standard 0) er det antal grader, den nedre grænse sænkes mellem `VP nat fra` og `VP nat til` (standard 22-06): min 19 °C og 1 K giver 18 °C om natten. `VP max rumtemp` er uændret, så planen både kan spare i en dyr aften og lagre varme, når natstrømmen er billig. Dagens grænse gælder, når natten begynder og slutter; planen regner i hele timer og varmer op i tide. Vil du sænke hele natten inkl. loftet, bruges `VP rum nat basis`.
+Justér med `VP min/max rumtemp`, `VP plan kWh-straf` og min/max varmeeffekt.
+
+**Huset læres hver nat (efter kl. 3) af hele døgn.** Over et døgn udlignes pumpens start og stop. Læringen finder varmetab, vind, sol og *gratis varme* fra mennesker og apparater, og den prøves på døgn, den ikke har set. Den tages kun i brug, når den rammer mindst lige så godt som læringen time for time (kræver mindst 6 hele døgn med målinger). `VP læring metode`, `VP læring døgnfejl` og `VP læring gratis varme` viser resultatet.
 
 **Backtest kører altid.** Hver time gemmes behov, COP og pris. Efter hvert døgn beregnes varmeudgiften i tre scenarier med samme COP-model, så kun *timingen* tæller: *uden flytning*, *faktisk* og *ideel* (fuld forudsigelse). Sensorerne `VP backtest …` viser opnået besparelse, mulig besparelse og effektivitet de seneste 7 døgn. Testsuiten kræver desuden, at planlæggeren aldrig er dyrere end ingen flytning. Eget historik-data kan prøves med `python3 tools/backtest_csv.py data.csv` (kolonner: start, q, need, cop, price).
 

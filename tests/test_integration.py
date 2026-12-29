@@ -591,6 +591,52 @@ async def test_plan_moves_only_the_vrc700_targets(hass, mqtt_mock):
     assert written <= ALLOWED
 
 
+async def test_night_drop_lowers_only_the_night_minimum(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_nat_min_fald", "value": 1},
+                                   blocking=True)
+    coord.p.update(min_rumtemp=19, max_rumtemp=21)
+    day = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    assert coord._night_drop(day) == 0 and coord._night_drop(day.replace(hour=2)) == 1
+    # egne tider: også uden om midnat, og en time tæller kun som nat, når den er det helt igennem
+    await hass.services.async_call("time", "set_value", {"entity_id": "time.vp_nat_fra", "time": "10:30:00"}, blocking=True)
+    await hass.services.async_call("time", "set_value", {"entity_id": "time.vp_nat_til", "time": "13:00:00"}, blocking=True)
+    assert coord._night_drop(day) == 1 and coord._night_drop(day.replace(hour=2)) == 0
+    assert [coord._night_drop_hour(day.replace(hour=h)) for h in (10, 11, 12, 13)] == [0, 1, 1, 0]
+    coord.times.update(nat_fra="22:00:00", nat_til="06:00:00")
+    coord._plan_key = None
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    tl = hass.states.get("sensor.vp_plan").attributes["timeline"]
+    for r in tl:
+        hour = dt_util.as_local(dt_util.parse_datetime(r["t"])).hour
+        assert r["min"] == (19 if 6 <= hour < 22 else 18)
+    assert coord._plan_params()["hi"] == 1.0            # loftet er det samme dag og nat
+
+
+async def test_house_is_learned_every_night_from_whole_days(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    midnight = dt_util.start_of_local_day()
+    i0 = int(midnight.timestamp() // 3600) - 24 * 12
+    def row(i):
+        to = 4 + 4 * ((i // 24) % 3 - 1) + 2 * ((i % 24) / 24)
+        return {"i": i, "q": None, "need": 4.0, "cop": 4.0, "price": 1.0, "off": 0.0, "sp": 20.0, "to": to, "x": 0.5,
+                "qr": max(0.3 * (20.5 - to) - 1.0, 0) * (2 if i % 2 else 0), "t": 20.5, "w": 0.0, "s": 0.0}
+    coord.history = [row(i) for i in range(i0, i0 + 24 * 12 + 2)]        # sidste time slutter kl. 02
+    coord._rc_idx, coord.fit = i0 + 24 * 11 + 12, {"prior": coord.p["plan_kapacitet"]}
+    coord._hour_done = True
+    await coord._evaluate_history()
+    assert coord.demand.day is None                                       # ikke nat-tid endnu, og under et døgn siden
+    coord.history += [row(i0 + 24 * 12 + k) for k in (2, 3)]
+    coord._hour_done = True
+    await coord._evaluate_history()
+    assert coord.demand.day["use"] and coord.demand.day["days"] >= 3
+    assert coord.demand.gain() > 0.5
+    assert coord.history[0]["need"] == 4.0                                # historikken selv ændres ikke
+    await coord.async_refresh()
+    assert coord.data["learn"]["laeringsmetode"] == "hele døgn"
+
+
 async def test_max_shift_zero_gives_the_old_mapping(hass, mqtt_mock):
     coord = await _start(hass, _entry_with_room_sensor(hass))
     await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_plan_max_forskydning", "value": 0},

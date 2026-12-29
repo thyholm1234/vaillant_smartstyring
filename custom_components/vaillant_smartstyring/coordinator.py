@@ -33,6 +33,7 @@ from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
 HISTORY_HOURS = 24 * 90   # timer gemt til husmodel og efterbetragtning (matcher glemsel på ca. 30 dages halveringstid)
+NIGHT_FIT_HOUR = 3         # huset læres hver nat efter dette klokkeslæt (eller ved næste mulighed)
 BT_DAYS = 100             # skal dække HISTORY_HOURS, ellers regnes de ældste døgn igen og igen og fortrænger de nyeste
 CHARGE_HYST = 5.0         # K: VRC700's ladehysterese (CylinderChargeHyst), når den ikke er læst endnu
 ROOM_STALE = timedelta(hours=6)   # rumføler uden livstegn så længe bruges ikke
@@ -422,6 +423,16 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _tin_set(self, now: datetime) -> float:
         return self.p["rum_dag_basis"] if self._is_day(now) else self.p["rum_nat_basis"]
 
+    def _night_drop(self, when: datetime) -> float:
+        """Så meget lavere må rummet blive mellem ``VP nat fra`` og ``VP nat til`` (K). Kun den nedre grænse."""
+        t, (fr, to) = dt_util.as_local(when).strftime("%H:%M:%S"), (self.times["nat_fra"], self.times["nat_til"])
+        night = fr <= t < to if fr <= to else (t >= fr or t < to)
+        return self.p["nat_min_fald"] if night else 0.0
+
+    def _night_drop_hour(self, start: datetime) -> float:
+        """Som ``_night_drop`` for en hel plantime: kun nat, når hele timen er det."""
+        return min(self._night_drop(start), self._night_drop(start + timedelta(minutes=59)))
+
     def _room_measured(self) -> float | None:
         if self.room_sensor:
             st = self.hass.states.get(self.room_sensor)
@@ -493,10 +504,13 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         clean = d.get("hwc", 0) <= 0.15 and d.get("q") is not None
         self.history.append({"i": idx, "q": round(d["q"], 3) if clean else None, "need": round(d["need"], 3),
                              "cop": round(d["cope"], 2), "price": round(d["price"], 4),
-                             "off": round(d.get("off", 0.0), 2),
+                             "off": round(d.get("off", 0.0), 2), "drop": round(d.get("drop") or 0.0, 1),
                              "sp": round(d["sp"], 2) if d.get("sp") is not None else None,
                              "to": round(d["to"], 1) if d.get("to") is not None else None,
-                             "x": round(d["room"] - d["tset"], 2) if d.get("room") is not None else None})
+                             "x": round(d["room"] - d["tset"], 2) if d.get("room") is not None else None,
+                             # til den natlige læring på hele døgn: al rumvarme (0 under varmt vand), inde, vind og sol
+                             **{k: round(d[v], 3) if d.get(v) is not None else None
+                                for k, v in (("qr", "q"), ("t", "tin"), ("w", "w"), ("s", "s"))}})
         self.history = self.history[-HISTORY_HOURS:]
         self._hour_done = True
 
@@ -517,11 +531,16 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._hour_done:
             return
         self._hour_done = False
-        rows, p = list(self.history), self.p
+        rows, p = [dict(r) for r in self.history], self.p
         idx = rows[-1]["i"]
         prior = p["plan_kapacitet"]
-        if idx - self._rc_idx >= 24 or self.fit.get("prior") != prior:
+        at, last = (dt_util.as_local(datetime.fromtimestamp(i * 3600, dt_util.UTC)) for i in (idx, self._rc_idx))
+        if idx - self._rc_idx >= 24 or (at.hour >= NIGHT_FIT_HOUR and at.date() != last.date()) or self.fit.get("prior") != prior:
+            self.demand.day = await self.hass.async_add_executor_job(learning.fit_days, rows, prior)
             a = self.demand.theta()[0]
+            for r in rows:               # behovet dengang blev regnet med en ældre model: brug den nyeste til tilpasningen
+                if r.get("t") is not None and r.get("x") is not None:
+                    r["need"] = self.demand.predict(r["t"] - r["x"], r["to"], r["w"], r["s"])
 
             def _fit() -> tuple[dict, dict | None]:
                 cap, n = house.fit_capacity(rows, a, prior)
@@ -532,7 +551,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.fit, rc = await self.hass.async_add_executor_job(_fit)
             self._rc_idx = idx
             self.rc = rc or self.rc
-        await self._run_backtests(rows)
+        await self._run_backtests(list(self.history))
 
     def _tank_params(self) -> dict:
         """Beholderens lærte værdier i stedet for de indstillede (de indstillede er a priori)."""
@@ -562,9 +581,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _plan_params(self) -> dict:
         p = self.p
+        slack = 0.0 if self._actuator() else 0.5      # komfortbåndet er præcis min-max, når planen flytter rummålet
         return dict(cap=self._cap(), a=self.demand.theta()[0], qmax=p["plan_max_varme"], qmin=p["plan_min_varme"],
-                    lo=min(p["min_rumtemp"] - p["rum_dag_basis"], -0.5),
-                    hi=max(p["max_rumtemp"] - p["rum_dag_basis"], 0.5),
+                    lo=min(p["min_rumtemp"] - p["rum_dag_basis"], -slack),
+                    hi=max(p["max_rumtemp"] - p["rum_dag_basis"], slack),
                     comfort=p["komfort_straf"], kwh_pen=p["kwh_straf"],
                     load_slope=round(self.cop_learner.load_slope(), 2))
 
@@ -657,17 +677,19 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if rc and self._plan_xm0 is not None:
             xm0 = self._plan_xm0 + 0.5 * (x0 - self._plan_x0)
         act = self._actuator() if (room is not None and bounds is None) else None
+        drops = [self._night_drop_hour(h.start) for h in hours] if bounds is None else None
         key = (now.timestamp() // 900, round(x0, 1), round(xm0, 1), tuple(sorted(pp.items())), act, len(hours),
+               drops and tuple(drops),
                hours[0].price, rc and (rc["ca"], rc["h"], rc["cm"]), away and (away[0].timestamp(), away[1]))
         if key == self._plan_key and self.plan_steps:
             return self.plan_steps
         if rc:
             kw = {k: v for k, v in pp.items() if k != "cap"}
             self.plan_steps = await self.hass.async_add_executor_job(
-                lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], act=act, **kw))
+                lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], act=act, drops=drops, **kw))
         else:
             self.plan_steps = await self.hass.async_add_executor_job(
-                lambda: mpc.plan(hours, x0, bounds=bounds, act=act, **pp))
+                lambda: mpc.plan(hours, x0, bounds=bounds, act=act, drops=drops, **pp))
         self._plan_key = key
         return self.plan_steps
 
@@ -679,7 +701,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             tl.append({"t": s.start.isoformat(), "temp": round(base + s.x_end, 2), "forskydning": s.shift, "q": s.q, "el": s.el,
                        "cost": s.cost, "hold_cost": round(hold, 3), "price": round(s.price, 3),
                        "cop": round(s.cop, 2), "need": round(s.need, 2),
-                       "heat_price": round(s.price / max(s.cop, 1.0), 3)})
+                       "heat_price": round(s.price / max(s.cop, 1.0), 3),
+                       "min": self.p["min_rumtemp"] - self._night_drop_hour(s.start)})
         plan_cost = sum(s.cost for s in steps[:24])
         hold_cost = sum(t["hold_cost"] for t in tl[:24])
         return {"offset": off, "aktiv": off is not None, "timeline": tl,
@@ -755,6 +778,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "behov_24t_kwh": need24,
             "effektiv_ude": round(eff, 1) if eff is not None else None,
             "model_fejl_kw": round(self.demand.err, 2) if self.demand.err is not None else None,
+            "gratis_varme": round(self.demand.gain(), 2),
+            "doegn_fejl_kw": (self.demand.day or {}).get("err"), "doegn_fejl_foer_kw": (self.demand.day or {}).get("err_hourly"),
+            "doegn_dage": (self.demand.day or {}).get("days", 0),
+            "laeringsmetode": self.demand.method(),
             "model_tillid": self.demand.confidence(),
             "timer_laert": round(self.demand.n),
             "indkoering": round(100 * self._ramp(now)),
@@ -984,8 +1011,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._state, self._state_since = state, dt_util.utcnow()
             age = 0
 
-        t_dag = logic.room_target(state, p["rum_dag_basis"], room, p)
-        t_nat = logic.room_target(state, p["rum_nat_basis"], room, p)
+        drop = self._night_drop(now)
+        pn = {**p, "min_rumtemp": p["min_rumtemp"] - drop}       # natsænkning: kun den nedre grænse
+        t_dag = logic.room_target(state, p["rum_dag_basis"], room, pn)
+        t_nat = logic.room_target(state, p["rum_nat_basis"], room, pn)
 
         # MPC: planlagt rumtemperatur erstatter de faste tillæg/fradrag (beskyttelser vinder altid)
         steps: list[mpc.PlanStep] = []
@@ -1013,15 +1042,15 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 shift = got[1].shift
                 if shift is not None:          # målet er et håndtag på varmen (se plan.Actuator)
                     self._shift_on = True
-                    t_dag = logic.shifted_target(p["rum_dag_basis"], shift, room, p)
-                    t_nat = logic.shifted_target(p["rum_nat_basis"], shift, room, p)
+                    t_dag = logic.shifted_target(p["rum_dag_basis"], shift, room, pn)
+                    t_nat = logic.shifted_target(p["rum_nat_basis"], shift, room, pn)
                     if self._pred is None:
                         act = self._actuator()
                         self._pred = {"i": int(now.timestamp() // 3600), "temp": self._tin_set(now) + plan_off,
                                       "shift": shift, "gain": act.gain, "cap": pp["cap"]}
                 else:
-                    t_dag = min(max(logic._half(p["rum_dag_basis"] + plan_off), p["min_rumtemp"]), p["max_rumtemp"])
-                    t_nat = min(max(logic._half(p["rum_nat_basis"] + plan_off), p["rum_nat_basis"] + pp["lo"]),
+                    t_dag = min(max(logic._half(p["rum_dag_basis"] + plan_off), pn["min_rumtemp"]), p["max_rumtemp"])
+                    t_nat = min(max(logic._half(p["rum_nat_basis"] + plan_off), p["rum_nat_basis"] + pp["lo"] - drop),
                                 p["rum_nat_basis"] + pp["hi"])
         away_info = None
         if state == "ude":
@@ -1046,7 +1075,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "reason": logic.reason(state, wanted, prot, pause_until=self.pause_until,
                                    energyintegral=_num(hass, self.raw_entity("energyintegral"), 0) or 0,
                                    outside=outside, power=_num(hass, self.raw_entity("power"), 0) or 0,
-                                   room=room, left_min=left, p=p),
+                                   room=room, left_min=left, p=pn),
             "target_day": t_dag, "target_night": t_nat, "target_water": t_vand,
             "rum_korrektion": self.room_corr if self._corr_active() else 0.0,
             "plan": {**self._plan_outputs(steps, plan_off, now),
@@ -1062,7 +1091,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data["away"].update(self._away_savings(now, home_at if self.away["active"] else None, raw_slots, outside_now))
 
         self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured(),
-                    {"price": cur_raw_price, "off": self._off_now})
+                    {"price": cur_raw_price, "off": self._off_now, "drop": self._night_drop(now)})
         await self._evaluate_history()
         data["backtest"] = self._backtest_outputs()
         data["learn"] = self._learn_outputs(now, outside_now)

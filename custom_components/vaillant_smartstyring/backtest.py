@@ -36,12 +36,13 @@ def day_backtest(rows: list[dict], *, cap: float, a: float, qmax: float, lo: flo
     base_cpk = sum(r["need"] * ci / lf(r["need"], r["need"]) for r, ci in zip(rows, c)) / need
     act_cpk = sum(r["q"] * ci / lf(r["q"], r["need"]) for r, ci in zip(rows, c)) / q_act
     hours = [P.PlanHour(r.get("start"), r["price"], r["cop"], r["need"]) for r in rows]
+    drops = [r.get("drop") or 0.0 for r in rows]
     if rc:
         steps = P.plan_rc(hours, 0.0, 0.0, lo=lo, hi=hi, a=a, ca=rc["ca"], cm=rc["cm"], h=rc["h"], qmax=qmax,
-                          comfort=comfort, kwh_pen=kwh_pen, load_slope=load_slope, act=act)
+                          comfort=comfort, kwh_pen=kwh_pen, load_slope=load_slope, act=act, drops=drops)
     else:
         steps = P.plan(hours, 0.0, lo=lo, hi=hi, cap=cap, a=a, qmax=qmax, comfort=comfort, kwh_pen=kwh_pen,
-                       load_slope=load_slope, act=act)
+                       load_slope=load_slope, act=act, drops=drops)
     q_ideal = sum(s.q for s in steps)
     ideal_cpk = (sum(s.q * ci / lf(s.q, s.need) for s, ci in zip(steps, c)) / q_ideal) if q_ideal > 0.5 else base_cpk
     ideal_cpk = min(ideal_cpk, base_cpk)    # planen kan aldrig være dårligere end ingen flytning

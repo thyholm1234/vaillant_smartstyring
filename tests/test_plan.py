@@ -54,12 +54,7 @@ class PlanTests(unittest.TestCase):
         pr = [0.5] * 8 + [2.3] * 5 + [1.0] * 11
         kw = {**KW, "lo": -1.0, "hi": 1.0, "cap": 4.5, "comfort": 0.2, "act": P.Actuator(0.55, 2.0)}
         s = P.plan(hours(pr, need=4.5), 0.0, **kw)
-        old, P.OVER_WEIGHT = P.OVER_WEIGHT, 1.0
-        try:
-            sym = P.plan(hours(pr, need=4.5), 0.0, **kw)
-        finally:
-            P.OVER_WEIGHT = old
-        self.assertGreater(max(x.x_end for x in s), max(x.x_end for x in sym))
+        self.assertGreater(max(x.x_end for x in s), 0.2)
         self.assertLessEqual(max(x.x_end for x in s), 1.0 + 1e-6)
         # uden håndtag (NIBE) er straffen uændret
         self.assertEqual(P._discomfort(0.5, None), 0.25)
@@ -81,15 +76,44 @@ class ActuatorTests(unittest.TestCase):
             self.assertAlmostEqual(s.q, 3.0 + 0.55 * s.shift, places=2)
 
     def test_lowers_in_the_expensive_hours_and_raises_before(self):
-        for s in (P.plan(hours(self.PR), 0.0, act=self.ACT, **KW),
-                  P.plan_rc(hours(self.PR), 0.0, 0.0, lo=-2.0, hi=3.0, a=0.3, ca=1.5, cm=8.0, h=1.0, qmax=9.0, act=self.ACT)):
+        # fra bunden af båndet skal der lagres før de dyre timer
+        for s in (P.plan(hours(self.PR), -2.0, act=self.ACT, **KW),
+                  P.plan_rc(hours(self.PR), -2.0, -2.0, lo=-2.0, hi=3.0, a=0.3, ca=1.5, cm=8.0, h=1.0, qmax=9.0, act=self.ACT)):
             self.assertTrue(all(x.shift < 0 for x in s[6:10]))
-            self.assertGreater(max(x.shift for x in s[:6]), 0)
+            self.assertGreater(s[5].x_end, -1.9)
 
-    def test_flat_price_almost_leaves_the_target_alone(self):
+    def test_night_drop_lowers_only_the_lower_limit(self):
+        """Natsænkning: huset må falde under min om natten, er oppe igen til dagen, og max er uændret."""
+        pr = [2.0] * 5 + [1.9] * 3 + [0.5] * 4 + [1.5] * 12          # dyr aften og første del af natten
+        night = [0.0] * 5 + [1.0] * 8 + [0.0] * 11                   # nat = time 5-12
+        for run in (lambda **k: P.plan(hours(pr, need=4.5), 0.0, lo=-0.5, hi=1.0, cap=4.5, a=0.3, qmax=9.0, comfort=0.2, **k),
+                    lambda **k: P.plan_rc(hours(pr, need=4.5), 0.0, 0.0, lo=-0.5, hi=1.0, a=0.3, ca=1.5, cm=5.0, h=2.0,
+                                          qmax=9.0, comfort=0.2, **k)):
+            base, low = run(act=self.ACT), run(act=self.ACT, drops=night)
+            self.assertGreaterEqual(min(s.x_end for s in base), -0.75)
+            self.assertLess(min(s.x_end for s in low[4:12]), min(s.x_end for s in base) - 0.1)
+            self.assertGreaterEqual(min(s.x_end for s in low[12:]), -0.75)     # over dagens bund ved nattens slut
+            self.assertLessEqual(max(s.x_end for s in low), 1.0 + 1e-6)
+            self.assertEqual(run(act=self.ACT, drops=[0.0] * 24), base)
+
+    def test_comfort_band_is_free_room(self):
+        """Inden for min-max er der ingen straf, så komfortstraffen ændrer intet; grænserne holdes stadig."""
+        kw = dict(lo=-1.0, hi=1.0, cap=4.5, a=0.3, qmax=9.0, act=self.ACT)
+        a, b = (P.plan(hours(self.PR, need=4.5), 0.0, comfort=c, **kw) for c in (0.0, 3.0))
+        self.assertEqual(a, b)
+        self.assertEqual({P._discomfort(x, self.ACT) for x in (-1.0, 0.0, 1.0)}, {0.0})
+        self.assertGreaterEqual(min(s.x_end for s in a), -1.05)
+        self.assertLessEqual(max(s.x_end for s in a), 1.0 + 1e-6)
+
+    def test_night_starts_and_ends_on_time(self):
+        self.assertEqual(P._night(5, [0, 1, 1, 1, 0]), [0, 1, 1, 0, 0])     # begge sider af natten holder dagens grænse
+        self.assertEqual(P._night(3, None), [0.0, 0.0, 0.0])
+
+    def test_flat_price_never_stores_heat(self):
+        """Uden prisforskel er der intet at vinde ved at lagre: huset glider mod min og holdes der."""
         s = P.plan(hours([1.0] * 24), 0.0, act=self.ACT, **KW)
-        self.assertLessEqual(sum(x.shift != 0 for x in s[:12]), 2)
-        self.assertLess(max(abs(x.x_end) for x in s[:12]), 0.2)
+        self.assertLessEqual(max(x.x_end for x in s), 0.0)
+        self.assertGreaterEqual(min(x.x_end for x in s), KW["lo"] - 0.05)
 
     def test_no_heat_need_gives_no_pointless_lowering(self):
         s = P.plan(hours([1.0, 3.0] * 6, need=0.0), 0.5, act=self.ACT, **KW)

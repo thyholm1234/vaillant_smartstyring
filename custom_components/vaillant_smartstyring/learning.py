@@ -219,7 +219,8 @@ class DemandLearner:
         self.lam = [[0.0] * 4 for _ in range(4)]   # data-præcision (Σ x xᵀ / σ²)
         self.eta = [0.0] * 4                       # Σ x y / σ²
         self.n = 0.0
-        self.err = None                            # glidende gns. absolut fejl [kW]
+        self.err = None                            # glidende gns. absolut fejl [kW] pr. time (mest start/stop)
+        self.day: dict | None = None               # nattens læring på hele døgn, se ``fit_days``
 
     @staticmethod
     def features(t_in: float, t_out: float, wind: float, sun: float, droom: float) -> list[float]:
@@ -227,6 +228,19 @@ class DemandLearner:
         return [dt, wind * dt, -sun, droom]
 
     def theta(self) -> list[float]:
+        """Husets tal i brug: nattens læring på hele døgn, når den rammer bedst, ellers den løbende."""
+        return list(self.day["theta"]) if self.day and self.day["use"] else self.hourly_theta()
+
+    def gain(self) -> float:
+        """Gratis varme fra mennesker, apparater m.m. [kW] (kun kendt af læringen på hele døgn)."""
+        return self.day["gain"] if self.day and self.day["use"] else 0.0
+
+    def method(self) -> str:
+        if not self.day:
+            return "time for time (samler hele døgn)"
+        return "hele døgn" if self.day["use"] else "time for time (rammer bedst)"
+
+    def hourly_theta(self) -> list[float]:
         L = [[(1 / self.PRIOR_SD[i] ** 2 if i == j else 0.0) + self.lam[i][j] for j in range(4)] for i in range(4)]
         e = [self.prior[i] / self.PRIOR_SD[i] ** 2 + self.eta[i] for i in range(4)]
         th = _solve(L, e) or list(self.prior)
@@ -234,15 +248,15 @@ class DemandLearner:
 
     def predict(self, t_in: float, t_out: float, wind: float, sun: float, droom: float = 0.0) -> float:
         x = self.features(t_in, t_out, wind, sun, droom)
-        return max(sum(t * v for t, v in zip(self.theta(), x)), 0.0)
+        return max(sum(t * v for t, v in zip(self.theta(), x)) - self.gain(), 0.0)
 
     def observe(self, q_kw: float, t_in: float, t_out: float, wind: float, sun: float, droom: float = 0.0,
                 weight: float = 1.0) -> bool:
         """Én timemåling. Ignorerer perioder uden varmebehov (ellers bias fra afskåret Q ≥ 0)."""
         if t_in - t_out < 3 or q_kw < 0.2 or weight <= 0:
             return False
-        before = self.predict(t_in, t_out, wind, sun, droom)
         x = self.features(t_in, t_out, wind, sun, droom)
+        before = self.predict(t_in, t_out, wind, sun, droom)
         s2 = self.NOISE_SD ** 2 / weight
         f = self.FORGET
         for i in range(4):
@@ -258,13 +272,13 @@ class DemandLearner:
         """Udetemperatur uden sol/vind der giver samme varmebehov (< ude = koldere, > ude = mildere)."""
         a = self.theta()[0]
         q = self.predict(t_in, t_out, wind, sun)
-        return t_in - q / a
+        return t_in - (q + self.gain()) / a
 
     def confidence(self) -> float:
         return round(self.n / (self.n + 100), 2)
 
     def dump(self) -> dict:
-        return {"lam": self.lam, "eta": self.eta, "n": self.n, "err": self.err, "prior_a": self.prior[0]}
+        return {"lam": self.lam, "eta": self.eta, "n": self.n, "err": self.err, "prior_a": self.prior[0], "day": self.day}
 
     def load(self, d: dict) -> None:
         try:
@@ -272,8 +286,83 @@ class DemandLearner:
             if len(lam) == 4 and len(eta) == 4:
                 self.lam, self.eta = [[float(v) for v in r] for r in lam], [float(v) for v in eta]
                 self.n, self.err = float(d.get("n", 0)), d.get("err")
+                self.day = d.get("day") or None
         except (KeyError, TypeError, ValueError):
             pass
+
+
+# --------------------------------------------------------------------------
+# Natlig læring på hele døgn
+# --------------------------------------------------------------------------
+DAY = 24
+DAY_STEP = 3                              # et vindue starter hver 3. time
+DAY_PRIOR = (0.30, 0.004, 1.0, None, 0.3)  # som DemandLearner + gratis varme [kW]; varmekapaciteten gives med
+DAY_SD = (0.10, 0.004, 1.0, None, 0.7)
+DAY_LIMITS = ((0.05, 1.5), (0.0, 0.05), (0.0, 6.0), (0.5, 60.0), (0.0, 3.0))
+DAY_NOISE = 0.5                           # kW på et døgnmiddel
+MIN_TESTS = 3                             # usete døgn, der skal være målt på, før metoden kan tages i brug
+
+
+def _day_window(by: dict[int, dict], i0: int) -> tuple[list[float], float] | None:
+    """(forklarende middelværdier, målt middelvarme) for 24 sammenhængende timer fra ``i0``."""
+    w = [by.get(i0 + k) for k in range(DAY)]
+    if any(r is None for r in w):
+        return None
+    dt = [max(r["t"] - r["to"], 0.0) for r in w]
+    x = [sum(dt) / DAY, sum(d * r["w"] for d, r in zip(dt, w)) / DAY, -sum(r["s"] for r in w) / DAY,
+         (w[-1]["t"] - w[0]["t"]) / (DAY - 1), -1.0]
+    return x, sum(r["qr"] for r in w) / DAY
+
+
+def _fit_windows(wins: list[tuple[list[float], float]], cap: float) -> list[float]:
+    prior = [cap if v is None else v for v in DAY_PRIOR]
+    sd = [0.5 * cap if v is None else v for v in DAY_SD]
+    n, s2 = len(prior), DAY_NOISE ** 2 * DAY / DAY_STEP        # vinduerne overlapper: et døgn tæller som én måling
+    m = [[1 / sd[i] ** 2 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    e = [prior[i] / sd[i] ** 2 for i in range(n)]
+    for x, y in wins:
+        for i in range(n):
+            e[i] += x[i] * y / s2
+            for j in range(n):
+                m[i][j] += x[i] * x[j] / s2
+    th = _solve(m, e) or prior
+    return [min(max(v, lo), hi) for v, (lo, hi) in zip(th, DAY_LIMITS)]
+
+
+def fit_days(rows: list[dict], cap: float, max_days: int = 40) -> dict | None:
+    """Lær husets varmebehov af hele døgn, og mål det på døgn, modellen ikke har set.
+
+    Over et døgn udlignes pumpens start og stop, som ellers fylder det meste af fejlen time for time.
+    For hvert afsluttet døgn tilpasses modellen kun på tiden før det og forudsiger så døgnets varme.
+    Læringen time for time (``DemandLearner``) får samme prøve, og ``use`` er sand, når hele døgn rammer mindst lige så godt.
+    """
+    by = {r["i"]: r for r in rows if None not in (r.get("qr"), r.get("t"), r.get("to"), r.get("w"), r.get("s"))}
+    if len(by) < DAY * (MIN_TESTS + 3):
+        return None
+    last = max(by)
+    first = max(min(by), last - max_days * DAY)
+    wins = [(i, w) for i in range(first, last - DAY + 2, DAY_STEP) if (w := _day_window(by, i))]
+    tests, new, old = 0, 0.0, 0.0
+    hourly, seen = DemandLearner(), first
+    for start in range(first + (last + 1 - first) % DAY, last - DAY + 2, DAY):
+        for i in range(seen, start):
+            if (r := by.get(i)) is not None:
+                p = by.get(i - 1)
+                hourly.observe(r["qr"], r["t"], r["to"], r["w"], r["s"], r["t"] - p["t"] if p else 0.0)
+        seen = start
+        before = [w for i, w in wins if i + DAY <= start]
+        day = _day_window(by, start)
+        if not day or len(before) < 2 * DAY // DAY_STEP:
+            continue
+        x, y = day
+        new += abs(max(sum(t * v for t, v in zip(_fit_windows(before, cap), x)), 0.0) - y)
+        old += abs(max(sum(t * v for t, v in zip(hourly.hourly_theta(), x)), 0.0) - y)
+        tests += 1
+    if tests < MIN_TESTS:
+        return None
+    th = _fit_windows([w for _i, w in wins], cap)
+    return {"theta": [round(v, 5) for v in th[:4]], "gain": round(th[4], 3), "days": tests,
+            "err": round(new / tests, 2), "err_hourly": round(old / tests, 2), "use": new <= old}
 
 
 # --------------------------------------------------------------------------

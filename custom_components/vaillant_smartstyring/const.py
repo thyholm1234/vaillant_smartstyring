@@ -69,6 +69,8 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("min_varighed", "VP min varighed", 15, 180, 15, "min", 30),
     ("min_rumtemp", "VP min rumtemp", 14, 24, 0.5, "°C", 19),
     ("max_rumtemp", "VP max rumtemp", 19, 28, 0.5, "°C", 24),
+    # om natten (VP nat fra/til) må rummet falde så meget lavere end min rumtemp; max og basis er uændret (0 = fra)
+    ("nat_min_fald", "VP nat lavere min", 0, 4, 0.5, "K", 0),
     ("vejr_fald", "VP vejr fald", 2, 15, 1, "K", 5),
     ("vejr_horisont", "VP vejr horisont", 3, 24, 1, "h", 12),
     ("vand_blok_timer", "VP vand blok timer", 1, 6, 0.5, "h", 2),
@@ -151,6 +153,8 @@ SWITCHES: list[tuple[str, str, bool]] = [
 TIMES: list[tuple[str, str, str]] = [
     ("vand_frist_1", "VP vand frist 1", "07:00:00"),
     ("vand_frist_2", "VP vand frist 2", "17:00:00"),
+    ("nat_fra", "VP nat fra", "22:00:00"),       # tidsrummet for "VP nat lavere min"
+    ("nat_til", "VP nat til", "06:00:00"),
 ] + [(f"tp_{w}_{i}", f"VP tp {w} {i}", "00:00:00") for i in (1, 2, 3) for w in ("fra", "til")]
 
 

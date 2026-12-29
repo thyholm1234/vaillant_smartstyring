@@ -25,7 +25,6 @@ except ImportError:      # køres uden for pakken (tests/værktøj)
     import house
 
 VIOLATION_PENALTY = 50.0   # kr pr. K uden for båndet (blød grænse så planen altid findes)
-OVER_WEIGHT = 0.25         # komfortstraf over basis i forhold til under (kun med ``Actuator``): billig varme må lagres
 LOAD_SLOPE = 0.2           # relativt COP-tab pr. enhed last over knækket (a priori; læres pr. anlæg)
 LOAD_KNEE = 0.45           # last (Q/qmax) hvor COP er højest; derover stiger fremløb og COP falder
 
@@ -87,8 +86,16 @@ class PlanStep:
 
 
 def _discomfort(x: float, act: Actuator | None) -> float:
-    """x², men mildere over basis, når planen flytter rummålet: der må gerne lagres billig varme før dyre timer."""
-    return x * x * (OVER_WEIGHT if act is not None and x > 0 else 1.0)
+    """Straf for afvigelse fra basis. Når planen flytter rummålet, er hele komfortbåndet frit rum: ingen straf
+    mellem min og max. Uden for båndet gælder ``VIOLATION_PENALTY``."""
+    return 0.0 if act is not None else x * x
+
+
+def _night(N: int, drops: list[float] | None) -> list[float]:
+    """Sænkning af bunden ved hver times slut. Den gælder kun, når både timen og den næste er nat, så huset ikke er
+    under dagens grænse, før natten begynder, og er oppe igen, når den slutter."""
+    d = [max(v, 0.0) for v in drops[:N]] if drops and len(drops) >= N else [0.0] * N
+    return [min(p) for p in zip(d, d[1:] + d[-1:])]
 
 
 def _interp(v: list[float], pos: float) -> float:
@@ -136,12 +143,13 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
          qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
          step: float = 0.1, nq: int = 10, load_slope: float = LOAD_SLOPE,
          load_knee: float = LOAD_KNEE, bounds: list[tuple[float, float, float]] | None = None,
-         act: Actuator | None = None) -> list[PlanStep]:
+         act: Actuator | None = None, drops: list[float] | None = None) -> list[PlanStep]:
     """Optimal plan for de givne timer. ``cap`` kWh/K, ``a`` kW/K, ``qmax``/``qmin`` kWh varme/time.
 
     ``bounds``: valgfri (lo, hi, komfortvægt) pr. time. Grænsen gælder temperaturen ved timens slut,
     komfortvægten afvigelsen ved timens start. Bruges til fravær: lav bund og ingen komfortstraf
     indtil hjemkomst, derefter det normale bånd.
+    ``drops``: valgfri natsænkning pr. time [K]; kun den nedre grænse sænkes, ``hi`` er uændret.
     """
     if not hours:
         return []
@@ -149,6 +157,9 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
     lo = min(min(b[0] for b in hb), lo, -step)
     hi = max(max(b[1] for b in hb), hi, step)
     hb = [(min(b[0], -step) if not bounds else b[0], max(b[1], step) if not bounds else b[1], b[2]) for b in hb]
+    low = _night(len(hours), drops)
+    hb = [(b[0] - d, b[1], b[2]) for b, d in zip(hb, low)]
+    lo -= max(low)
     n = int(round((hi - lo) / step)) + 1
     xs = [lo + i * step for i in range(n)]
     N = len(hours)
@@ -208,11 +219,14 @@ def _bilinear(v: list[float], nm: int, na: int, fa: float, fm: float) -> float:
 def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: float, a: float, ca: float, cm: float,
             h: float, qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
             step: float = 0.25, nq: int = 8, load_slope: float = LOAD_SLOPE, load_knee: float = LOAD_KNEE,
-            act: Actuator | None = None) -> list[PlanStep]:
+            act: Actuator | None = None, drops: list[float] | None = None) -> list[PlanStep]:
     """Som ``plan`` men med to tilstande (luft ``xa`` og masse ``xm``, se ``house.py``). Dynamisk programmering på 2D-gitter."""
     if not hours:
         return []
     lo, hi = min(lo, -step), max(hi, step)
+    low = _night(len(hours), drops)
+    floor = [lo - d for d in low]
+    lo -= max(low)
     na = int(round((hi - lo) / step)) + 1
     mlo, mhi = lo - 1.0, hi + 1.0
     nm = int(round((mhi - mlo) / step)) + 1
@@ -234,8 +248,8 @@ def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: floa
             a1, m1 = fa + g0 * o[0], fm + g1 * o[0]
             if a1 > hi:
                 c, a1 = c + (a1 - hi) * VIOLATION_PENALTY, hi
-            elif a1 < lo:
-                c, a1 = c + (lo - a1) * VIOLATION_PENALTY, lo
+            elif a1 < floor[k]:
+                c, a1 = c + (floor[k] - a1) * VIOLATION_PENALTY, max(a1, lo)
             if m1 > mhi:
                 c, m1 = c + (m1 - mhi) * 5.0, mhi
             elif m1 < mlo:
