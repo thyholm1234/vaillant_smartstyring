@@ -105,6 +105,8 @@ def fit(rows: list[dict], a: float, cap: float) -> dict | None:
 # --------------------------------------------------------------------------
 SPAN = 12                 # timer pr. måling: lang nok til at føleropløsning og træghed ikke dominerer
 MIN_SPANS = 8             # færre målinger: brug forhåndsskønnet
+CAP_SPAN, CAP_STRIDE = 24, 12   # varmekapacitet: hele døgn, et nyt hver 12. time
+CAP_MIN = 5               # færre perioder: brug indstillingen
 GAIN_PRIOR = 0.55         # kW varme pr. K højere rummål (målt på anlægget nov-dec 2026: 0,49-0,65)
 GAIN_PRIOR_SD = 0.15
 GAIN_LIMITS = (0.2, 1.2)
@@ -117,26 +119,37 @@ def _blend(info: float, est: float, var: float, prior: float, sd: float) -> floa
     return (w * est + w0 * prior) / (w + w0)
 
 
-def fit_capacity(rows: list[dict], a: float, prior: float) -> tuple[float, int]:
-    """(varmekapacitet kWh/K, antal målinger) ud fra ``C·Δx = Σ(q − behov − a·x)`` over ``SPAN`` timer.
+def _detrend(v: list[float]) -> list[float]:
+    """Afvigelsen fra den bedste rette linje."""
+    n, mk, mv = len(v), (len(v) - 1) / 2, sum(v) / len(v)
+    b = sum((k - mk) * (y - mv) for k, y in enumerate(v)) / sum((k - mk) ** 2 for k in range(n))
+    return [y - mv - b * (k - mk) for k, y in enumerate(v)]
 
-    Over én time er temperaturændringen mindre end følerens opløsning, og kapaciteten bliver systematisk
-    for lille. Skønnet trækkes mod ``prior`` (indstillingen) og holdes inden for 0,5-3 gange den.
+
+def fit_capacity(rows: list[dict], a: float, prior: float) -> tuple[float, int]:
+    """(varmekapacitet kWh/K, antal perioder): hvor meget temperaturen svinger, når der lagres og hentes varme.
+
+    I hver periode på ``CAP_SPAN`` timer sammenlignes rummets temperatur med den ophobede varme over behovet, begge
+    uden deres rette linje. Et varmebehov, der rammer jævnt skævt hele døgnet, bliver til en ret linje og tæller
+    derfor ikke med; ellers ville det ligne et for lille varmelager. Skønnet trækkes mod ``prior`` (indstillingen),
+    efter hvor enige perioderne er, og holdes inden for 0,5-3 gange den.
     """
     pts = []
-    for xs, us in windows(rows, SPAN, SPAN // 2):
-        pts.append((xs[-1] - xs[0], sum(u - a * x for u, x in zip(us, xs))))
-    if len(pts) < MIN_SPANS:
-        return prior, len(pts)
+    for xs, us in windows(rows, CAP_SPAN, CAP_STRIDE):
+        s = [0.0]
+        for u, x in zip(us, xs):
+            s.append(s[-1] + u - a * x)
+        dx, ds = _detrend(xs), _detrend(s)
+        pts.append((sum(x * x for x in dx), sum(x * y for x, y in zip(dx, ds))))
     n = len(pts)
-    mx, my = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
-    sxx = sum((x - mx) ** 2 for x, _ in pts)
-    if sxx < 1e-6:
+    sxx = sum(p[0] for p in pts)
+    if n < CAP_MIN or sxx < 1e-3:
         return prior, n
-    est = sum((x - mx) * (y - my) for x, y in pts) / sxx
-    var = sum((y - my - est * (x - mx)) ** 2 for x, y in pts) / (n - 2)
-    # vinduerne overlapper halvt: kun ca. halvdelen er uafhængige
-    c = _blend(sxx / 2, est, max(var, 1.0), prior, 0.5 * prior)
+    est = sum(p[1] for p in pts) / sxx
+    # perioderne overlapper; få perioder må ikke se sikre ud, blot fordi de tilfældigt er enige
+    eff = n * CAP_STRIDE / CAP_SPAN
+    var = sum((xy - est * xx) ** 2 for xx, xy in pts) / sxx ** 2 * n / eff + (0.5 * prior) ** 2 / eff
+    c = _blend(1.0, est, var, prior, 0.5 * prior)
     return min(max(c, 0.5 * prior), 3 * prior), n
 
 

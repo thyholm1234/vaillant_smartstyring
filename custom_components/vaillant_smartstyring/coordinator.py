@@ -265,6 +265,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # ældre versioner målte rumafvigelsen mod rumtemperaturen selv (altid 0): kassér den og husmodellen
             self.history = [{**r, "x": None} for r in self.history]
             self.rc, self._rc_idx = None, 0
+        if self.room_sensor and sv.get("room_sensor") != self.room_sensor:
+            # målt med en anden (eller ukendt) føler: husets temperatur og varmelager læres forfra af den valgte
+            self.history = [{**r, "x": None, "t": None} for r in self.history]
+            self.rc, self.demand.day = None, None
+            self.fit = {k: v for k, v in self.fit.items() if k in ("gain", "gain_n")}
         self.bt_days = list(sv.get("bt_days") or [])
         for grp, objs in (("integrators", self.integrators), ("periods", self.periods)):
             for k, o in objs.items():
@@ -357,6 +362,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
             "fit": self.fit, "plan_bias": self.plan_bias, "hwc_day_prev": self.hwc_day_prev,
             "history": self.history[-HISTORY_HOURS:], "bt_days": self.bt_days[-BT_DAYS:], "x_mod_setpunkt": True,
+            "room_sensor": self.room_sensor,
             "room_corr": self.room_corr, "room_corr_at": iso(self.room_corr_at),
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
@@ -480,7 +486,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         done = self._hour.add(str(int(ts // 3600)), dt_s, {
             "q": b["varmeeffekt_rum"] if b["maalt"] else None, "to": outside, "need": need, "cope": cope, "w": wind, "s": sun, "hwc": float(hwc_heat),
             "sp": None if self.nibe else x.get("z1day" if self._is_day(now) else "z1night"),
-            "tin": room if room is not None else self._tin_set(now), "tset": self._tin_set(now), "room": room, **(extra or {})})
+            # er der valgt en rumføler, er den det eneste mål for husets temperatur: mangler den, læres der ikke
+            "tin": room if room is not None or self.room_sensor else self._tin_set(now), "tset": self._tin_set(now), "room": room, **(extra or {})})
         if not done or prev_key is None:
             return
         idx = int(prev_key)
@@ -493,8 +500,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._prev_room = (idx, done["room"])
         else:
             self._prev_room = None
-        if done.get("hwc", 0) > 0.15 or "to" not in done or "q" not in done:
-            return  # timen er forurenet af varmt vand
+        if done.get("hwc", 0) > 0.15 or any(k not in done for k in ("to", "q", "tin")):
+            return  # timen er forurenet af varmt vand, eller der mangler en måling
         self.demand.observe(done["q"], done["tin"], done["to"], done["w"], done["s"], droom, done["coverage"])
 
     def _record_hour(self, idx: int, d: dict) -> None:
@@ -542,11 +549,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if r.get("t") is not None and r.get("x") is not None:
                     r["need"] = self.demand.predict(r["t"] - r["x"], r["to"], r["w"], r["s"])
 
+            # varmt vand giver 0 kW rumvarme; det er en måling og ikke et hul i historikken
+            whole = [{**r, "q": r["qr"]} if r.get("qr") is not None else r for r in rows]
+
             def _fit() -> tuple[dict, dict | None]:
-                cap, n = house.fit_capacity(rows, a, prior)
+                cap, n = house.fit_capacity(whole, a, prior)
                 gain, m = house.fit_gain(rows)
                 return ({"cap": round(cap, 2), "cap_n": n, "gain": round(gain, 3), "gain_n": m, "prior": prior},
-                        house.fit(rows, a, cap))
+                        house.fit(whole, a, cap))
 
             self.fit, rc = await self.hass.async_add_executor_job(_fit)
             self._rc_idx = idx

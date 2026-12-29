@@ -196,6 +196,9 @@ def _solve(a: list[list[float]], b: list[float]) -> list[float] | None:
     return x
 
 
+STOPPED_NEED = 1.0        # kW: først ved dette behov er en time uden varme et pumpestop og ikke mildt vejr
+
+
 class DemandLearner:
     """Bayesiansk lineær regression på timemiddelværdier.
 
@@ -252,8 +255,11 @@ class DemandLearner:
 
     def observe(self, q_kw: float, t_in: float, t_out: float, wind: float, sun: float, droom: float = 0.0,
                 weight: float = 1.0) -> bool:
-        """Én timemåling. Ignorerer perioder uden varmebehov (ellers bias fra afskåret Q ≥ 0)."""
-        if t_in - t_out < 3 or q_kw < 0.2 or weight <= 0:
+        """Én timemåling. Ignorerer perioder uden varmebehov (ellers bias fra afskåret Q ≥ 0).
+
+        En time med stoppet pumpe tæller med, når huset har brug for varme; ellers læres kun af timerne med
+        varme på, og behovet bliver gættet for højt."""
+        if t_in - t_out < 3 or weight <= 0 or (q_kw < 0.2 and self.predict(t_in, t_out, wind, sun) < STOPPED_NEED):
             return False
         x = self.features(t_in, t_out, wind, sun, droom)
         before = self.predict(t_in, t_out, wind, sun, droom)

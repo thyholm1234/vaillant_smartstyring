@@ -90,6 +90,14 @@ class DemandTests(unittest.TestCase):
         self.assertEqual(d.confidence(), 0)
         self.assertAlmostEqual(d.effective_outdoor(21, 5, 0, 0), 5, delta=0.01)
 
+    def test_stopped_pump_counts_when_the_house_needs_heat(self):
+        """Pumpen kører til/fra: læres der kun af timerne med varme på, bliver behovet gættet dobbelt så højt."""
+        d = LR.DemandLearner()
+        for k in range(600):
+            to = -3 + k % 11
+            self.assertTrue(d.observe(0.25 * (21 - to) * (2 if k % 2 else 0), 21, to, 0, 0))
+        self.assertAlmostEqual(d.predict(21, 2, 0, 0), 0.25 * 19, delta=0.4)
+
     def test_dump_load(self):
         d = LR.DemandLearner()
         for to in range(-5, 10):

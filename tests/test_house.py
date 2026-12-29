@@ -83,8 +83,25 @@ class FitTests(unittest.TestCase):
     def test_capacity_is_not_biased_low_by_sensor_noise(self):
         for cap in (5.0, 10.0):
             est, n = H.fit_capacity(shift_rows(cap, 0.55), 0.3, 6.0)
-            self.assertGreater(n, 40)
+            self.assertGreaterEqual(n, 30)
             self.assertAlmostEqual(est, cap, delta=0.25 * cap)
+
+    def test_capacity_is_not_fooled_by_a_wrong_need(self):
+        """Et varmebehov, der rammer 0,5 kW skævt hele tiden, må ikke ligne et mindre varmelager."""
+        rows = [{**r, "need": r["need"] + 0.5} for r in shift_rows(10.0, 0.55)]
+        self.assertAlmostEqual(H.fit_capacity(rows, 0.3, 6.0)[0], 10.0, delta=2.5)
+
+    def test_hot_water_every_day_does_not_stop_the_learning(self):
+        """Timer med varmt vand er 0 kW rumvarme; som huller bryder de alle hele døgn."""
+        rnd, x, u, rows = random.Random(3), 0.0, 0.0, []
+        for i in range(20 * 24):
+            u = rnd.choice((-1.1, 0.0, 1.1)) if i % 4 == 0 else u
+            q = 0.0 if i % 24 == 2 else 4.5 + u
+            rows.append({"i": i, "q": q, "need": 4.5, "x": x + rnd.gauss(0, 0.03)})
+            x += (q - 4.5 - 0.3 * x) / 9.0
+        self.assertAlmostEqual(H.fit_capacity(rows, 0.3, 4.5)[0], 9.0, delta=1.5)
+        holes = [{**r, "q": None} if r["i"] % 24 == 2 else r for r in rows]
+        self.assertEqual(H.fit_capacity(holes, 0.3, 4.5), (4.5, 0))
 
     def test_capacity_falls_back_to_the_setting(self):
         self.assertEqual(H.fit_capacity(shift_rows(8.0, 0.55, n=30), 0.3, 6.0)[0], 6.0)

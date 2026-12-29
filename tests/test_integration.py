@@ -722,6 +722,36 @@ async def test_silent_room_sensor_is_dropped(hass, mqtt_mock, freezer):
     assert coord._room_measured() is None
 
 
+async def test_nothing_replaces_a_missing_room_sensor(hass, mqtt_mock):
+    """Er rumføleren valgt, må hverken VRC700's føler eller måltemperaturen træde i stedet for den."""
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    coord.sw["brug_vrc_rumfoeler"] = True
+    hass.states.async_set(coord.e("z1roomtemp"), "23.5")
+    hass.states.async_set(ROOM, "unavailable")
+    assert coord._room_measured() is None
+    coord.history, coord._hour, coord._learn_ts = [], type(coord._hour)(), None
+    n = coord.demand.n
+    t0 = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    x = {"power": 1.0, "yield": 4.0, "status": "heat_compressor_active"}
+    b = {"kompressor": True, "maalt": True, "varmeeffekt": 4.0, "varmeeffekt_rum": 4.0}
+    for m in range(0, 66, 2):
+        coord._learn(x, b, t0 + timedelta(minutes=m), 2.0, coord._room_measured(), {"price": 1.0, "off": 0.0})
+    assert coord.history and coord.history[-1]["t"] is None and coord.history[-1]["x"] is None
+    assert coord.demand.n == n
+
+
+@pytest.mark.parametrize("saved,kept", [(ROOM, 0.4), ("sensor.en_anden", None), (None, None)])
+async def test_history_from_another_room_sensor_is_not_used(hass, hass_storage, mqtt_mock, saved, kept):
+    entry = _entry_with_room_sensor(hass)
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = {"version": STORE_VERSION, "key": key, "data": {
+        "x_mod_setpunkt": True, "room_sensor": saved, "fit": {"cap": 3.0, "cap_n": 9, "gain": 0.7, "gain_n": 9, "prior": 6.0},
+        "history": [{"i": 1, "q": 3.0, "qr": 3.0, "need": 3.0, "cop": 4.0, "price": 1.0, "off": 0.0, "x": 0.4, "t": 0.4}]}}
+    coord = await _start(hass, entry)
+    assert coord.history[0]["x"] == kept and coord.history[0]["t"] == kept and coord.history[0]["qr"] == 3.0
+    assert ("cap" in coord.fit) == (kept is not None) and coord.fit["gain"] == 0.7
+
+
 async def test_old_forecast_runs_out(hass, setup):
     coord = hass.data[DOMAIN][setup.entry_id]
     now = dt_util.now()
