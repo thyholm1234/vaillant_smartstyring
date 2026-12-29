@@ -11,7 +11,7 @@ Elprisen hentes fra en sensor med en `prices`-attribut (kvartpriser). Testet med
 | Område | Hvad den gør |
 |---|---|
 | **Prisstyring** | Prisniveau (billig/normal/dyr) fra kvartpriser **omregnet til varmepris** (elpris ÷ forventet COP pr. kvarter, se nedenfor), forvarmning før dyr periode og ved temperaturfald (vejrprognose), minimumstid i hver tilstand, beskyttelse (failsafe, bagud, kulde, høj last). Skriver måltemperaturer (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`) til VRC700 – kun ved ændring. |
-| **Varmt vand** | Plan efter to frister (billigste opvarmningsblok), eller engangsladning i billigste blok. **Legionella** efter pris i et vindue omkring et fast interval, med nødfrist og besked ved fejl. |
+| **Varmt vand** | Billigste samlede plan efter elpris, COP ved den ventede udetemperatur og beholderens lærte tab: lad højt i en billig time, og lad temperaturen falde mod fristen. De to frister er bløde, og planen lader aldrig i dyre timer. Alternativt engangsladning i billigste blok. **Legionella** efter pris i et vindue omkring et fast interval, med nødfrist og besked ved fejl. |
 | **Tidsprogrammer** | Redigér Z1Timer / HwcTimer / NoiseReductionTimer pr. dag (3 perioder) eller som uge-tekst (`06:00-16:00, 22:00-24:00`), kopiér mandag til hverdage/alle, genindlæs alle. Validerer overlap og 10-min-opløsning. |
 | **Driftsform** | Valg for rum/vand/global driftsform, sænkningsdrift, rumtemp-modulering, adaptiv varmekurve og særfunktion følger VRC700 direkte begge veje. |
 | **Parameter-editor** | Læs/skriv udvalgte VRC700-parametre med grænseværdier. |

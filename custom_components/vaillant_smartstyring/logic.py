@@ -412,7 +412,7 @@ class WaterBlock:
     end: int
     target: float
     cost: float
-    status: str  # plan | ok | nu
+    status: str  # plan | ok | nu | udskudt
 
     def encode(self) -> str:
         return f"{self.deadline}|{self.start}|{self.end}|{self.target:g}|{self.cost:g}|{self.status}"
@@ -420,7 +420,7 @@ class WaterBlock:
 
 def water_plan(slots: list[Slot], now: datetime, storage_temp: float,
                deadlines: list[tuple[int, int, float]], p: dict) -> list[WaterBlock]:
-    """deadlines: [(time h, min, krævet temp)]. Billigste opvarmningsblok før hver frist."""
+    """deadlines: [(time h, min, krævet temp)]. Billigste samlede plan efter pris, vejr/COP og beholderens lærte tab."""
     nowts = now.timestamp()
     q = _price_queue(slots, nowts)
     dl = []
@@ -429,7 +429,26 @@ def water_plan(slots: list[Slot], now: datetime, storage_temp: float,
             D = (now.replace(hour=hh, minute=mm, second=0, microsecond=0) + timedelta(days=off)).timestamp()
             if nowts < D <= nowts + 30 * 3600:
                 dl.append((D, tk))
-    return _plan_deadlines(q, nowts, storage_temp, dl, p)
+    if not q or not dl:
+        return _plan_deadlines(q, nowts, storage_temp, dl, p)
+    return _optimal_charges(q, nowts, storage_temp, dl, p, dear_slots(slots, p))
+
+
+def dear_slots(slots: list[Slot], p: dict) -> set[float]:
+    """Starttider for dyre kvarterer: klart over gennemsnittet af døgnet omkring dem (±12 t).
+
+    Dyrt er 15 % over snittet, eller blandt de ``dyreste_andel`` % og mindst 5 % over snittet."""
+    ts = [(s.start.timestamp(), s.price) for s in slots]
+    top = 100 - p.get("dyreste_andel", 25)
+    out = set()
+    for t, x in ts:
+        near = [y for u, y in ts if abs(u - t) < 12 * 3600]
+        mean = sum(near) / len(near)
+        over = x - mean
+        rank = sum(1 for y in near if y < x) / len(near) * 100
+        if over > 0.15 * abs(mean) or (rank >= top and over > 0.05 * abs(mean)):
+            out.add(t)
+    return out
 
 
 def _price_queue(slots: list[Slot], nowts: float) -> list[tuple[float, float]]:
@@ -459,6 +478,115 @@ def water_plan_until(slots: list[Slot], now: datetime, storage_temp: float, dead
 def water_lift(hysteresis: float) -> float:
     """Mindste løft (K) af beholderen, der får anlægget til at lade: hysteresen + ét målertrin (0,5 K)."""
     return hysteresis + 0.5 if hysteresis > 0 else 0.0
+
+
+_charge_table: dict = {}      # senest beregnede tabel (se _optimal_charges)
+
+
+def _optimal_charges(q: list[tuple[float, float]], nowts: float, storage_temp: float,
+                     dl: list[tuple[float, float]], p: dict, dear: set[float]) -> list[WaterBlock]:
+    """Billigste samlede plan for beholderen frem til sidste frist (dynamisk programmering pr. kvarter).
+
+    Prisen er elpris / forventet COP ved timens udetemperatur (se ``heat_adjust``); dertil kommer, at COP falder
+    ca. 2 % pr. K beholderen bliver varmere, at en varm beholder taber mere, og at anlægget kun lader ved et løft
+    over ladehysteresen. Derfor kan det betale sig at lade højt i en billig time og lade temperaturen falde mod
+    fristen. Fristerne er bløde: at mangle 1 K koster som at lave 2 K til døgnets gennemsnitspris, og under
+    ``vand_hold_temp`` koster hver K pr. time en kvart K. Dyre kvarterer (``dear``) bruges aldrig.
+    """
+    rate, kwhk = p["vand_opvarmning"], p["vand_kwh_pr_k"]
+    hold, Tmax = p["vand_hold_temp"], int(p["vand_max_temp"])
+    lift = max(water_lift(p.get("vand_ladehysterese", 0)), 1.0)
+    t0 = nowts // 900 * 900
+    price = {t // 900 * 900: x for t, x in q}
+    N = int((max(D for D, _ in dl) - t0) // 900) + 1
+    due: dict[int, float] = {}
+    for D, Treq in dl:
+        k = max(int((D - t0) // 900), 1)
+        due[k] = max(due.get(k, 0), Treq)
+    mean = max(sum(abs(x) for x in price.values()) / len(price), 0.01)
+    room, ref = 20.0, p["varmt_vand_basis"] + 2           # tabet er lært omkring basis + 2 °C
+
+    def cool(T: float) -> float:
+        return T - p["vand_afkoling"] / 4 * max(T - room, 0) / (ref - room)
+
+    def short(k: int, T: float) -> float:
+        """Straf ved kvarter k: mangler til en frist og koldt vand."""
+        return mean * (2 * max(due.get(k, 0) - T, 0) + 0.06 * max(hold - T, 0))
+
+    def charge(i: int, T: float, target: int) -> tuple[int, float] | None:
+        """(kvarterer, pris) for at lade fra T til target fra kvarter i; None hvis det er umuligt eller dyrt."""
+        n = max(int(ceil((target - T) / rate * 4)), 1)
+        if i + n > N or free[i] < n:
+            return None
+        avg = (cum[i + n] - cum[i]) / n
+        c = avg * (target - T) * (1 + 0.02 * ((target + T) / 2 - 45)) + mean      # + en kompressorstart
+        for j in range(1, n + 1):
+            t = T + (target - T) * j / n
+            if t < hold or i + j in due:
+                c += short(i + j, t)
+        return n, c
+
+    # løbende prissum, og hvor mange kvarterer i træk der må lades fra hvert kvarter
+    cum, free = [0.0], [0] * (N + 1)
+    for i in range(N):
+        cum.append(cum[-1] + price.get(t0 + i * 900, 0.0))
+    for i in range(N - 1, -1, -1):
+        t = t0 + i * 900
+        free[i] = free[i + 1] + 1 if t in price and t not in dear else 0
+
+    G0, GN = 15, 2 * (75 - 15) + 1               # ½ K-gitter, 15-75 °C
+
+    def value(i: int, T: float) -> float:
+        x = min(max((T - G0) * 2, 0), GN - 1)
+        g = min(int(x), GN - 2)
+        return V[i][g] + (V[i][g + 1] - V[i][g]) * (x - g)
+
+    def best(i: int, T: float) -> tuple[float, int, int]:
+        """(samlet pris, mål, kvarterer) for det bedste valg i kvarter i; mål 0 = vent."""
+        Tn = cool(T)
+        out = (short(i + 1, Tn) + value(i + 1, Tn), 0, 1)
+        if free[i]:
+            for target in range(int(ceil(T + lift)), Tmax + 1):
+                r = charge(i, T, target)
+                if r and r[1] + value(i + r[0], target) < out[0] - 1e-9:
+                    out = (r[1] + value(i + r[0], target), target, r[0])
+        return out
+
+    # tabellen afhænger ikke af beholderen lige nu: genbrug den, til kvarter, priser eller indstillinger skifter
+    key = (t0, N, rate, lift, hold, Tmax, ref, p["vand_afkoling"], tuple(sorted(due.items())),
+           tuple(sorted((t, round(x, 3), t in dear) for t, x in price.items())))
+    if _charge_table.get("key") == key:
+        V = _charge_table["V"]
+    else:
+        V = [[0.0] * GN for _ in range(N + 1)]
+        for i in range(N - 1, -1, -1):
+            V[i] = [best(i, G0 + g / 2)[0] for g in range(GN)]
+        _charge_table.update(key=key, V=V)
+
+    # spil planen igennem fra beholderens faktiske temperatur
+    blocks, temps, i, T = [], {}, 0, storage_temp
+    while i < N:
+        _, target, n = best(i, T)
+        if target:
+            ts = [t0 + (i + j) * 900 for j in range(n)]
+            cost = sum(price[t] for t in ts) / n * (target - T) * kwhk
+            blocks.append((i, max(ts[0], nowts), ts[-1] + 900, target, round(cost, 2)))
+            temps.update({i + j: T + (target - T) * j / n for j in range(1, n + 1)})
+            T = float(target)
+        else:
+            T = cool(T)
+            temps[i + 1] = T
+        i += n
+    out, prev = [], -1
+    for D, Treq in sorted(dl):
+        k = max(int((D - t0) // 900), 1)
+        mine = [x for x in blocks if prev <= x[0] < k]
+        for _, s0, e, target, cost in mine:
+            out.append(WaterBlock(int(D), int(s0), int(e), target, cost, "nu" if s0 <= nowts else "plan"))
+        if not mine:
+            out.append(WaterBlock(int(D), 0, 0, Treq, 0, "ok" if temps.get(k, T) >= Treq - 0.5 else "udskudt"))
+        prev = k
+    return out
 
 
 def _plan_deadlines(q: list[tuple[float, float]], nowts: float, storage_temp: float,
@@ -522,7 +650,8 @@ def legionella_plan(known: list[Slot], tomorrow: list[Slot], forecast: list[Slot
                     now: datetime, last: datetime | None, p: dict, enabled: bool = True) -> datetime | None:
     """Billigste blok i vinduet [sidst+(interval-vindue), sidst+(interval+vindue)] dage.
 
-    Kendte priser bruges direkte, prognoser med 5 % tillæg. Er vinduet udløbet, returneres nu.
+    Kendte priser bruges direkte, prognoser med 5 % tillæg. Er vinduet udløbet, bruges
+    billigste blok i det næste døgn (nu, hvis der ingen priser er).
     """
     if not enabled or last is None:
         return None
@@ -551,7 +680,12 @@ def legionella_plan(known: list[Slot], tomorrow: list[Slot], forecast: list[Slot
                 best = (a, s0)
     if best:
         return datetime.fromtimestamp(best[1], now.tzinfo)
-    return now if nowts > senest else None
+    if nowts <= senest:
+        return None
+    # vinduet er udløbet: billigste blok i det næste døgn, så den ikke havner i den dyreste time
+    late = [(sum(q[t] for t in ts[i:i + n]) / n, max(ts[i], nowts)) for i in range(len(ts) - n + 1)
+            if ts[i] < nowts + 86400 and ts[i + n - 1] == ts[i] + (n - 1) * 900]
+    return datetime.fromtimestamp(min(late)[1], now.tzinfo) if late else now
 
 
 # --------------------------------------------------------------------------

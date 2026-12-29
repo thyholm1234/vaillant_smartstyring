@@ -145,7 +145,7 @@ class T(unittest.TestCase):
         # kold beholder -> plan i den billige blok, ikke lige nu
         s2 = day([2.0] * 24) + [L.Slot(NOW + timedelta(hours=h, minutes=15*q), NOW + timedelta(hours=h, minutes=15*q+15), 0.3 if 3 <= h < 6 else 2.0)
                                  for h in range(0, 24) for q in range(4)]
-        plan = L.water_plan(s2, NOW, 30, [(23, 0, 50)], P)
+        plan = L.water_plan(s2, NOW, 40, [(23, 0, 50)], P)
         self.assertEqual(plan[0].status, "plan")
         b = plan[0]
         self.assertTrue(NOW.timestamp() + 3 * 3600 - 1 <= b.start or b.end <= NOW.timestamp() + 6 * 3600 + 900)
@@ -158,20 +158,70 @@ class T(unittest.TestCase):
         """VRC700 lader kun, når beholderen er mindst en hysterese under målet (29/12: 44 °C mod mål 46 °C)."""
         s = day([2.0] * 48)
         p = {**P, "vand_ladehysterese": 5, "vand_max_temp": 55}
-        dl = [(NOW + timedelta(hours=1)).hour, 0, 45]
+        dl = [(NOW + timedelta(hours=1)).hour, 0, 48]
         old = L.water_plan(s, NOW, 44, [tuple(dl)], P)[0]
-        self.assertLess(old.target - 44, 5)                       # sådan blev opladningen aldrig til noget
         b = L.water_plan(s, NOW, 44, [tuple(dl)], p)[0]
-        self.assertEqual(b.status, "plan")
-        self.assertGreaterEqual(b.target - 44, 5)
+        self.assertIn(b.status, ("plan", "nu"))
+        self.assertGreaterEqual(b.target - 44, 5.5)
+        self.assertLess(old.target, b.target)
         self.assertLessEqual(b.target, 55)
         # stort løft i forvejen: uændret
         self.assertEqual(L.water_plan(s, NOW, 30, [(23, 0, 50)], P), L.water_plan(s, NOW, 30, [(23, 0, 50)], p))
         # varm nok: stadig ingen opladning
         self.assertEqual(L.water_plan(s, NOW, 52, [tuple(dl)], p)[0].status, "ok")
         # for varm til at kunne lade uden at overskride maks: ingen opladning, der alligevel ikke starter
-        self.assertEqual(L.water_plan(s, NOW, 52, [(dl[0], 0, 54)], p)[0].status, "ok")
+        self.assertEqual(L.water_plan(s, NOW, 52, [(dl[0], 0, 54)], p)[0].start, 0)
         self.assertEqual(L.water_lift(0), 0)
+
+    # kr/kWh kl. 17 den 29/12 til kl. 04 den 31/12, som anlægget så dem
+    PRICES_2912 = [1.555, 1.583, 1.563, 1.434, .852, .868, .773, .445, .517, .529, .515, .545, .551, .684, .899, 1.112,
+                   1.275, 1.281, 1.247, 1.264, 1.317, 1.517, 1.6, 1.731, 2.292, 2.303, 2.246, 2.134, 1.559, 1.529, 1.336,
+                   1.031, 1.017, .997, .974, .978]
+
+    def test_water_never_charges_in_dear_hours(self):
+        """29/12 kl. 16:58: 43 °C, frist 45 °C kl. 17 -> ladede straks til 1,5 kr i stedet for at vente til natten."""
+        t0 = datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc)
+        s = [L.Slot(t0 + timedelta(minutes=15 * i), t0 + timedelta(minutes=15 * i + 15), pr)
+             for i, pr in enumerate(x for h in [1.508] + self.PRICES_2912 for x in [h] * 4)]
+        p = {**P, "vand_ladehysterese": 5}
+        dear = L.dear_slots(s, p)
+        dl = [(7, 0, 50), (17, 0, 45)]
+        plan = L.water_plan(s, t0 + timedelta(minutes=58), 43, dl, p)
+        self.assertEqual((plan[0].status, plan[0].start), ("udskudt", 0))
+        self.assertIsNone(L.active_water_block(plan, t0 + timedelta(minutes=58)))
+        self.assertEqual(plan[1].status, "plan")
+        self.assertIn(datetime.fromtimestamp(plan[1].start, timezone.utc).hour, range(0, 6))
+        # uanset tidspunkt og beholdertemperatur: aldrig en blok i et dyrt kvarter
+        for m in range(0, 24 * 60, 60):
+            for tank in (25, 34, 38, 41, 43, 46, 50):
+                now = t0 + timedelta(minutes=m)
+                for b in L.water_plan(s, now, tank, dl, p):
+                    used = [t for t in dear if b.start and t + 900 > b.start and t < b.end]
+                    self.assertFalse(used, (now, tank, b))
+        # koldt vand om aftenen: vent, til det ikke er dyrt længere
+        b = next(b for b in L.water_plan(s, t0 + timedelta(minutes=58), 34, dl, p) if b.start)
+        self.assertGreaterEqual(b.start, (t0 + timedelta(hours=5)).timestamp())
+        # ens priser: intet er dyrt, og en frist der ikke kan nås, lades straks
+        flat = [L.Slot(x.start, x.end, 1.0) for x in s]
+        self.assertEqual(L.dear_slots(flat, p), set())
+        self.assertEqual(L.water_plan(flat, t0 + timedelta(minutes=58), 36, dl, p)[0].status, "nu")
+
+    def test_water_charges_high_when_cheap(self):
+        """Billig nat, dyrere dag: én opladning om natten, høj nok til også at dække fristen kl. 17."""
+        t0 = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc)
+        h = [.31, .37, .33, .35, .39, .44, .65, .75, .75, .73, .73, .7, .71, .69, .85, 1.02, 1.04] + self.PRICES_2912
+        s = [L.Slot(t0 + timedelta(minutes=15 * i), t0 + timedelta(minutes=15 * i + 15), x)
+             for i, x in enumerate(x for y in h for x in [y] * 4)]
+        p = {**P, "vand_ladehysterese": 5, "vand_afkoling": 0.454, "vand_opvarmning": 13.61}
+        b = [b for b in L.water_plan(s, t0, 49, [(7, 0, 50), (17, 0, 45)], p)
+             if b.start and b.start < (t0 + timedelta(hours=17)).timestamp()]
+        self.assertEqual(len(b), 1)
+        self.assertLess(b[0].start, (t0 + timedelta(hours=6)).timestamp())
+        self.assertGreaterEqual(b[0].target, 54)
+        # koldt vejr om natten giver lavere COP og dermed højere varmepris: så flyttes opladningen til dagen
+        cold = [L.Slot(x.start, x.end, 1.2 if x.start.hour < 7 else x.price) for x in s]
+        b2 = [b for b in L.water_plan(cold, t0, 46, [(17, 0, 45)], p) if b.start]
+        self.assertGreaterEqual(b2[0].start, (t0 + timedelta(hours=7)).timestamp())
 
     def test_cheapest_block(self):
         s = day([2.0] * 12 + [1.0] * 2 + [0.1] * 3 + [2.0] * 7)

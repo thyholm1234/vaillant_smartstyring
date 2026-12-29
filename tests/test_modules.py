@@ -115,7 +115,8 @@ class Legionella(unittest.TestCase):
         self.assertIsNone(L.legionella_plan(known, [], [], True, now, now - timedelta(days=3), p))   # før vinduet
         t = L.legionella_plan(known, [], [], True, now, now - timedelta(days=6, hours=12), p)
         self.assertEqual(t, now + timedelta(minutes=15 * 20))
-        self.assertEqual(L.legionella_plan(known, [], [], True, now, now - timedelta(days=9), p), now)  # vindue udløbet → nu
+        self.assertEqual(L.legionella_plan(known, [], [], True, now, now - timedelta(days=9), p), t)    # vindue udløbet → billigst i døgnet
+        self.assertEqual(L.legionella_plan([], [], [], True, now, now - timedelta(days=9), p), now)     # ingen priser → nu
         self.assertIsNone(L.legionella_plan(known, [], [], True, now, None, p))
         self.assertIsNone(L.legionella_plan(known, [], [], True, now, now - timedelta(days=7), p, enabled=False))
 

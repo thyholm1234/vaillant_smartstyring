@@ -2037,6 +2037,12 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save()
             await self.async_refresh()
             return
+        # slip også varmtvandsmålet; ellers lader VRC700 videre mod det låste mål
+        now = dt_util.now()
+        if self.lock_until and self.lock_until > now:
+            self.lock_until = now
+            await self._save()
+            await self.async_refresh()
         for prm in ("Z1SFMode", "HwcSFMode"):
             await mqtt.async_publish(self.hass, f"{self.mqtt_prefix}/{self.circuit}/{prm}/set", "auto")
             await asyncio.sleep(2)
