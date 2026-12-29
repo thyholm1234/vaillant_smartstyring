@@ -1,7 +1,7 @@
-# Udkast: bedre udnyttelse af VRC700's rummål
+# v1.5.0: bedre udnyttelse af VRC700's rummål
 
 Grundlag: v1.4.8 (`3480b67`) + dit commit om 30 dages glemsel og 90 dages historik (`debb770`).
-Der styres stadig kun med `Z1DayTemp`, `Z1NightTemp` og `HwcTempDesired`. Intet er udgivet eller installeret.
+Der styres stadig kun med `Z1DayTemp`, `Z1NightTemp` og `HwcTempDesired`. Udkastet blev udgivet som v1.5.0; "Udkast" nedenfor er denne version.
 
 ## Kort fortalt
 
@@ -90,7 +90,7 @@ Det, din løsning allerede gør mindst lige så godt: COP lært af egne målinge
 Styringen dér er uændret bortset fra fejlrettelserne. Loggen viser, at myUplink 21. december afviste legionellaens stoptemperatur 60 °C og starttemperatur 55 °C. Det er ikke rettet; tjek, hvad anlægget tillader.
 
 ## Prøv det, og gå tilbage
-1. Udgiv som ny version, og installér den, som du plejer.
+1. Installér v1.5.0 via opdateringen i Home Assistant.
 2. Behold komfortstraf 0,2 og max forskydning 2 K, eller start forsigtigt med 1 K.
 3. Følg `sensor.vp_plan_status`, `sensor.vp_laering_varme_pr_k_rummal`, kompressorstarter og rumtemperatur i en uge.
 4. Tilbage til den gamle opførsel uden ny version: sæt `number.vp_plan_max_forskydning` til 0.
