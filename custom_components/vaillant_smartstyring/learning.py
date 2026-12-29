@@ -129,7 +129,7 @@ class CopLearner:
         self.slope_acc[1] += el * e * max(-0.5, min(loss, 0.8))
 
     def load_slope(self) -> float:
-        """Lært relativt COP-tab pr. enhed last over knækket (a priori 0,3 trækkes mod data); lavlast under referencebåndet ignoreres (cykling)."""
+        """Lært relativt COP-tab pr. enhed last over knækket (a priori 0,2 trækkes mod data); lavlast under referencebåndet ignoreres (cykling)."""
         sxx, sxy = self.slope_acc
         w = self.SLOPE_PRIOR_W
         s = (sxy + w * self.SLOPE_PRIOR) / (sxx + w)
@@ -206,7 +206,6 @@ class DemandLearner:
         C  [kWh/K]      varmekapacitet (kun lærbar med rumføler, ellers a priori)
     """
 
-    NAMES = ("a", "b", "c", "C")
     PRIOR = (0.30, 0.004, 1.0, 5.0)
     PRIOR_SD = (0.15, 0.004, 1.0, 5.0)
     LIMITS = ((0.05, 1.5), (0.0, 0.05), (0.0, 6.0), (0.0, 40.0))
@@ -502,7 +501,12 @@ class PriceProfile:
 # Timemiddelværdier
 # --------------------------------------------------------------------------
 class HourAccumulator:
-    """Tidsvægtet middel pr. kalendertime. ``add`` returnerer en afsluttet time (dict) ved timeskift."""
+    """Tidsvægtet middel pr. kalendertime. ``add`` returnerer en afsluttet time (dict) ved timeskift.
+
+    Hver værdi skal selv være målt i mindst 40 min af timen; ellers udelades den, så et udfald på én
+    føler ikke giver et timemiddel af få minutter.
+    """
+    MIN_S = 2400
 
     def __init__(self) -> None:
         self.hour: str | None = None
@@ -525,8 +529,8 @@ class HourAccumulator:
 
     def finish(self) -> dict | None:
         out = None
-        if self.dur >= 2400:   # mindst 40 min af timen målt
-            out = {k: self.sums[k] / self.wsum[k] for k in self.sums if self.wsum[k] > 0}
+        if self.dur >= self.MIN_S:
+            out = {k: self.sums[k] / self.wsum[k] for k in self.sums if self.wsum[k] >= self.MIN_S}
             out["coverage"] = min(self.dur / 3600, 1.0)
         self.sums, self.wsum, self.dur = {}, {}, 0.0
         return out

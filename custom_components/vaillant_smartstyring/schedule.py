@@ -12,7 +12,6 @@ PROGRAMS = {
     "Varmt vand (HwcTimer)": "HwcTimer",
     "Støjreduktion (NoiseReductionTimer)": "NoiseReductionTimer",
 }
-SAVE_TO = ["Kun valgt dag", "Hverdage (man–fre)", "Weekend (lør–søn)", "Alle dage"]
 _HM = re.compile(r"^\d{1,2}:\d{2}$")
 
 

@@ -99,6 +99,7 @@ MEASURED = [
     ("learn", "vind_koef", "VP læring vindfølsomhed", "W/(m/s·K)", None, M),
     ("learn", "sol_koef", "VP læring solvarme ved fuld sol", "kW", None, M),
     ("learn", "kapacitet", "VP læring varmekapacitet", "kWh/K", None, M),
+    ("learn", "varme_pr_k", "VP læring varme pr. K rummål", "kW/K", None, M),
     ("learn", "behov_nu_kw", "VP varmebehov nu", "kW", None, M),
     ("learn", "behov_24t_kwh", "VP varmebehov næste 24 t", "kWh", None, M),
     ("learn", "effektiv_ude", "VP effektiv udetemperatur", "°C", SensorDeviceClass.TEMPERATURE, M),
@@ -118,6 +119,7 @@ MEASURED = [
     ("advice", "anbefalet_fmax", "VP kurve-rådgiver anbefalet max fremløb", "°C", SensorDeviceClass.TEMPERATURE, M),
     ("advice", "anbefalet_fmin", "VP kurve-rådgiver anbefalet min fremløb", "°C", SensorDeviceClass.TEMPERATURE, M),
     ("advice", "tekst", "VP kurve-rådgiver", None, None, None),
+    ("plan", "status", "VP plan status", None, None, None),
     ("plan", "besparelse_24t", "VP plan forventet besparelse 24 t", "DKK", None, M),
     ("plan", "plan_kr_24t", "VP plan elomkostning 24 t", "DKK", None, M),
     ("top", "legionella_plan", "VP legionella plan", None, TS, None),
@@ -155,7 +157,7 @@ SOLAR_SENSORS = [
 EBUSD_ONLY = {"vf1_afvigelse", "kappe_varmezone", "flow_maal_aktuelt", "flow_afvigelse", "dt_ved_flow_maal",
               "flow_fra_varme_dt", "anbefalet_pumpe", "flow_ved_konf_pumpe", "pumpe_flow_model", "radiatorkreds_flow",
               "varmeproduktion_vand", "varme_vand", "scop_livstid_vand", "pump_card_text",
-              "el_opvarmning_i_dag_vrc", "el_varmt_vand_i_dag_vrc"}
+              "el_opvarmning_i_dag_vrc", "el_varmt_vand_i_dag_vrc", "varme_pr_k"}
 
 
 async def async_setup_entry(hass, entry, async_add_entities):

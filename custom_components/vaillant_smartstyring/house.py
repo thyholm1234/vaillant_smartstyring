@@ -12,6 +12,8 @@ kapacitet på husets egne timedata (``fit``); ellers bruges den enkle model.
 """
 from __future__ import annotations
 
+from math import isfinite
+
 SUB = 8                      # delskridt pr. time (stabilitet ved lille ca og stor h)
 CA_GRID = (0.8, 1.5, 3.0, 5.0)           # kWh/K
 H_GRID = (0.5, 1.0, 2.0, 4.0)            # kW/K
@@ -73,7 +75,7 @@ def fit(rows: list[dict], a: float, cap: float) -> dict | None:
     wins = windows(rows)
     if len(wins) < MIN_WINDOWS:
         return None
-    best1 = (float("inf"), cap)
+    err1 = float("inf")          # bedste enkelt-kapacitet
     for sc in CM_SCALE:
         c = max(cap * sc, 0.5)
 
@@ -83,9 +85,7 @@ def fit(rows: list[dict], a: float, cap: float) -> dict | None:
                 x = x + (u - a * x) / c
                 o.append(x)
             return o
-        e = _sse(wins, one)
-        if e < best1[0]:
-            best1 = (e, c)
+        err1 = min(err1, _sse(wins, one))
     best2 = (float("inf"), None)
     for ca in CA_GRID:
         for h in H_GRID:
@@ -95,7 +95,75 @@ def fit(rows: list[dict], a: float, cap: float) -> dict | None:
                 e = _sse(wins, lambda x0, us: simulate(phi, gam, x0, x0, us))
                 if e < best2[0]:
                     best2 = (e, (ca, h, cm))
-    gain = 1 - best2[0] / best1[0] if best1[0] > 0 else 0.0
+    gain = 1 - best2[0] / err1 if err1 > 0 else 0.0
     ca, h, cm = best2[1]
-    return {"two": gain >= MIN_GAIN, "ca": ca, "h": h, "cm": round(cm, 2), "cap1": round(best1[1], 2),
-            "gain": round(gain, 3), "windows": len(wins)}
+    return {"two": gain >= MIN_GAIN, "ca": ca, "h": h, "cm": round(cm, 2), "gain": round(gain, 3), "windows": len(wins)}
+
+
+# --------------------------------------------------------------------------
+# Varmekapacitet og VRC700's respons, målt over halve døgn
+# --------------------------------------------------------------------------
+SPAN = 12                 # timer pr. måling: lang nok til at føleropløsning og træghed ikke dominerer
+MIN_SPANS = 8             # færre målinger: brug forhåndsskønnet
+GAIN_PRIOR = 0.55         # kW varme pr. K højere rummål (målt på anlægget nov-dec 2026: 0,49-0,65)
+GAIN_PRIOR_SD = 0.15
+GAIN_LIMITS = (0.2, 1.2)
+
+
+def _blend(info: float, est: float, var: float, prior: float, sd: float) -> float:
+    """Bayesiansk vægtet middel af målingen (information ``info``/``var``) og forhåndsskønnet."""
+    w = info / max(var, 1e-9)
+    w0 = 1 / sd ** 2
+    return (w * est + w0 * prior) / (w + w0)
+
+
+def fit_capacity(rows: list[dict], a: float, prior: float) -> tuple[float, int]:
+    """(varmekapacitet kWh/K, antal målinger) ud fra ``C·Δx = Σ(q − behov − a·x)`` over ``SPAN`` timer.
+
+    Over én time er temperaturændringen mindre end følerens opløsning, og kapaciteten bliver systematisk
+    for lille. Skønnet trækkes mod ``prior`` (indstillingen) og holdes inden for 0,5-3 gange den.
+    """
+    pts = []
+    for xs, us in windows(rows, SPAN, SPAN // 2):
+        pts.append((xs[-1] - xs[0], sum(u - a * x for u, x in zip(us, xs))))
+    if len(pts) < MIN_SPANS:
+        return prior, len(pts)
+    n = len(pts)
+    mx, my = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    if sxx < 1e-6:
+        return prior, n
+    est = sum((x - mx) * (y - my) for x, y in pts) / sxx
+    var = sum((y - my - est * (x - mx)) ** 2 for x, y in pts) / (n - 2)
+    # vinduerne overlapper halvt: kun ca. halvdelen er uafhængige
+    c = _blend(sxx / 2, est, max(var, 1.0), prior, 0.5 * prior)
+    return min(max(c, 0.5 * prior), 3 * prior), n
+
+
+def fit_gain(rows: list[dict], prior: float = GAIN_PRIOR) -> tuple[float, int]:
+    """(kW varme pr. K rummål, antal målinger) ud fra middelvarme ~ konstant + udetemperatur + rummål.
+
+    Rækkerne skal have ``sp`` (rummålet VRC700 kørte efter) og ``to`` (udetemperatur).
+    """
+    blocks: dict[int, list[dict]] = {}
+    for r in rows:
+        v = [r.get(k) for k in ("q", "sp", "to")]
+        if all(x is not None and isfinite(x) for x in v):
+            blocks.setdefault(r["i"] // SPAN, []).append(r)
+    pts = [tuple(sum(r[k] for r in b) / len(b) for k in ("q", "sp", "to"))
+           for b in blocks.values() if len(b) >= SPAN * 2 // 3]
+    if len(pts) < MIN_SPANS:
+        return prior, len(pts)
+    n = len(pts)
+    mq, ms, mt = (sum(p[i] for p in pts) / n for i in range(3))
+    d = [(q - mq, s - ms, t - mt) for q, s, t in pts]
+    stt = sum(t * t for _q, _s, t in d) + 1e-9
+    kq, ks = sum(q * t for q, _s, t in d) / stt, sum(s * t for _q, s, t in d) / stt
+    res = [(q - kq * t, s - ks * t) for q, s, t in d]            # udetemperaturens andel fjernet
+    sss = sum(s * s for _q, s in res)
+    if sss < 0.5:                                                # rummålet har næsten ikke været ændret
+        return prior, n
+    est = sum(q * s for q, s in res) / sss
+    var = sum((q - est * s) ** 2 for q, s in res) / max(n - 3, 1)
+    g = _blend(sss, est, max(var, 0.04), prior, GAIN_PRIOR_SD)
+    return min(max(g, GAIN_LIMITS[0]), GAIN_LIMITS[1]), n

@@ -36,6 +36,15 @@ class Metrics(unittest.TestCase):
         self.assertAlmostEqual(i.total, 2.0 * 0.5 + 4.0 * 0.5)          # venstre: forrige værdi gælder
         j = M.Integrator(); j.load(i.dump()); self.assertAlmostEqual(j.total, i.total)
 
+    def test_integrator_stops_when_the_source_is_gone(self):
+        i = M.Integrator()
+        i.update(0, 2.0)
+        for t in range(60, 6 * 3600, 60):          # føleren er væk i 6 timer
+            i.update(t, None)
+        self.assertAlmostEqual(i.total, 2.0 * M.Integrator.MAX_GAP / 3600)
+        i.update(6 * 3600, 2.0); i.update(6 * 3600 + 1800, 2.0)
+        self.assertAlmostEqual(i.total, 2.0 * M.Integrator.MAX_GAP / 3600 + 1.0)   # tæller igen
+
     def test_period_meter(self):
         p = M.PeriodMeter("daily")
         d1 = datetime(2026, 12, 14, 10, tzinfo=UTC)
@@ -112,19 +121,3 @@ class Legionella(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_period_meter_continues_carried_value():
-    from datetime import datetime
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("metrics", "custom_components/vaillant_smartstyring/metrics.py")
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-    now = datetime(2026, 12, 16, 20, 0)
-    pm = m.PeriodMeter("daily")
-    pm.continue_from(now, 7.5)
-    assert pm.update(now, 1000.0) == 7.5          # kilden står på 1000: base = 992,5
-    assert pm.update(now, 1001.0) == 8.5
-    assert pm.update(datetime(2026, 12, 17, 0, 1), 1002.0) == 0.0   # ny dag nulstiller
-    pm2 = m.PeriodMeter("daily")
-    pm2.continue_from(now, 3.0)
-    assert pm2.update(datetime(2026, 12, 17, 0, 1), 50.0) == 0.0    # overtaget værdi hører til en anden dag

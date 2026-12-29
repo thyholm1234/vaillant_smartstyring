@@ -29,7 +29,10 @@ Hver kvarter beregnes en **plan for de næste op til 48 timer** (dynamisk progra
 
 `pris = (elpris + kWh-straf) · varme / COP  +  komfortstraf · (afvigelse fra basis)²`
 
-COP kommer fra den lærte model, husets varmebehov (inkl. sol og vind) fra den lærte varmebehovsmodel, og husets varmekapacitet fra `VP plan husets varmekapacitet` (eller lært, hvis du har en rumføler). Den planlagte rumtemperatur skrives som måltemperatur til VRC700 (afrundet til 0,5 °C). Beskyttelser (failsafe, bagud, kulde), pause og fravær har altid forrang (under fravær med hjemkomst bruges planen til genopvarmningen, se nedenfor). Slå planen fra med `VP optimeret rumplan (MPC)` for at gå tilbage til de faste tillæg/fradrag.
+COP kommer fra den lærte model, husets varmebehov (inkl. sol og vind) fra den lærte varmebehovsmodel, og husets varmekapacitet fra `VP plan husets varmekapacitet` (med rumføler justeret efter målingerne over halve døgn; indstillingen er udgangspunktet). **Med rumføler (ebusd)** er VRC700's rummål planens håndtag: den vælger time for time, hvor mange hele grader målet skal flyttes fra basis (højst `VP plan max forskydning`, standard 2 K), ud fra hvor meget varme en grad giver på dit anlæg (`VP læring varme pr. K rummål`, lært af historikken). Målet kan derfor kortvarigt være fx 22,5 °C, selvom huset kun skal være 20,5 °C; `VP min/max rumtemp` gælder den *målte* temperatur. Sæt `VP plan max forskydning` til 0 for den gamle opførsel.
+**Uden rumføler og på NIBE** skrives den planlagte rumtemperatur som måltemperatur (afrundet til 0,5 °C).
+
+`VP plan status` viser, om planen styrer, og hvad der eventuelt mangler (priser, rumføler, prognose, forbindelse). Beskyttelser (failsafe, bagud, kulde), pause og fravær har altid forrang (under fravær med hjemkomst bruges planen til genopvarmningen, se nedenfor). Slå planen fra med `VP optimeret rumplan (MPC)` for at gå tilbage til de faste tillæg/fradrag.
 Justér med `VP plan komfortstraf` (højere = mere stabil temperatur), `VP plan kWh-straf` og min/max varmeeffekt.
 
 **Backtest kører altid.** Hver time gemmes behov, COP og pris. Efter hvert døgn beregnes varmeudgiften i tre scenarier med samme COP-model, så kun *timingen* tæller: *uden flytning*, *faktisk* og *ideel* (fuld forudsigelse). Sensorerne `VP backtest …` viser opnået besparelse, mulig besparelse og effektivitet de seneste 7 døgn. Testsuiten kræver desuden, at planlæggeren aldrig er dyrere end ingen flytning. Eget historik-data kan prøves med `python3 tools/backtest_csv.py data.csv` (kolonner: start, q, need, cop, price).
@@ -54,8 +57,8 @@ Uden hjemkomsttidspunkt holder fraværet blot fraværstemperaturen med brugsvand
 ## Selvlæring
 Integrationen lærer din varmepumpe og dit hus at kende (gemmes og overlever genstart; nulstil med `learning_reset`):
 - **COP:** måler varme/el pr. bin (udetemp 2 K × fremløb 5 K) og korrigerer Carnot-modellen. Få data trækker mod typeskiltet, mere data mod målingerne (Bayesiansk indsnævring, langsom glemsel).
-- **Varmebehov:** timemiddel af rumvarme mod ΔT, **vind** og **sol** (solhøjde beregnes ud fra HA-lokation, skydække fra vejrprognosen): `Q = a·ΔT + b·vind·ΔT − c·sol + C·dT_rum/dt`. Giver sensorerne *effektiv udetemperatur* og *varmebehov næste 24 t*, som bruges til vejr-forvarmning. Angiv en **rumtemperatur-sensor** i opsætningen, så lærer den også husets varmekapacitet.
-- **Rum selvjustering (kræver ekstern rumføler, kun ebusd):** er den målte temperatur mere end 0,3 K over det ønskede, sænkes rummålet til VRC700 med 0,5 K; er den under, hæves det. Højst ét trin hver anden time, mellem −4 og +1 K. Udgangspunktet kan sættes med `number.vp_rum_korrektion`. `VP rum basis` betyder derfor den temperatur, du ønsker i huset. Se `VP rum korrektion`; slå fra med `VP rum selvjustering`.
+- **Varmebehov:** timemiddel af rumvarme mod ΔT, **vind** og **sol** (solhøjde beregnes ud fra HA-lokation, skydække fra vejrprognosen): `Q = a·ΔT + b·vind·ΔT − c·sol + C·dT_rum/dt`. Giver sensorerne *effektiv udetemperatur* og *varmebehov næste 24 t*, som bruges til vejr-forvarmning. Med en **rumtemperatur-sensor** i opsætningen læres også husets varmekapacitet. Halveringstiden er ca. 30 dage, og historikken gemmes i 90 dage.
+- **Rum selvjustering (kræver ekstern rumføler, kun ebusd):** er den målte temperatur mere end 0,3 K over det ønskede, sænkes rummålet til VRC700 med 0,5 K; er den under, hæves det. Når planen flytter målet, sammenlignes i stedet med den temperatur, planen ventede (middel over et døgn), så forvarmning ikke tæller som "for varmt". Højst ét trin hver anden time, mellem −4 og +1 K. Udgangspunktet kan sættes med `number.vp_rum_korrektion`. `VP rum basis` betyder derfor den temperatur, du ønsker i huset. Se `VP rum korrektion`; slå fra med `VP rum selvjustering`.
 - **Husmodel med to tidskonstanter (kræver rumføler):** hver dag tilpasses en 2R2C-model (hurtig rumluft + langsom hus-/gulvmasse) til de målte timer og sammenlignes med den enkle model. Kun hvis den reducerer kvadratfejlen med mindst 15 %, bruger planlæggeren den (2D-dynamisk programmering). Så forvarmer planen i tide, selvom rummet først mærker varmen efter nogle timer. Sensor `VP læring husmodel` viser hvilken model der er i brug.
 - **Varmtvandsbeholder:** afkøling (målt i hvile over mindst 45 min, uden tapning) læres af følerens målinger, og hver opvarmning regnes som `tid = fast + pr. K` og `el = fast + pr. K` (opstart tæller med). Målt walk-forward på 5 åbne anlæg fra HeatpumpMonitor.org (`tools/tank_backtest.py`): varighedsfejl 10 min mod 57 min med faste værdier, el-fejl 24 % mod 402 %. De indstillede værdier (*VP vand afkoling/opvarmning/kwh pr k*) er a priori og trækkes ud, efterhånden som der kommer data; vandplanen bruger de lærte værdier.
 - **Elprisens døgnform:** lærer afvigelsen fra dagsgennemsnittet pr. klokketime (hverdag/weekend). Planen forlænges til 36 t med forventet pris efter de kendte timer, så den ikke tømmer huset lige før en pris, den endnu ikke kender.
@@ -78,13 +81,13 @@ Vælg `nibe` som anlæg ved opsætning. Entiteterne findes ud fra to præfiks (s
 
 `VP K pr. trin` (standard 0,4): NIBE angiver ca. 1 trin pr. grad for gulvvarme og 2–3 trin pr. grad for radiatorer. Rumføler er valgfri (indstilling *Rumtemperatur-sensor*); uden den regnes der på modellen alene.
 
-Ekstra entiteter med NIBE (samme id'er som et tidligere NIBE-hjælpersetup, så fx `heatpump-hydraulic-card` virker uændret): `sensor.vp_kort_tilstand`, `vp_driftsstatus`, `vp_mal_forskydning`, `vp_el_effekt`, `vp_varmeeffekt_nibe`, `vp_el_time`/`vp_varme_time`/`vp_rumvarme_time`, `vp_scop_1_aar`, `vp_scop_10_aar` og `binary_sensor.vp_afrimning`, `vp_ventil_varmt_vand`, `vp_varmt_vand_engangshaevning`, `vp_dagperiode`.
+Ekstra entiteter med NIBE (bruges bl.a. af `heatpump-hydraulic-card`): `sensor.vp_kort_tilstand`, `vp_driftsstatus`, `vp_mal_forskydning`, `vp_el_effekt`, `vp_varmeeffekt_nibe`, `vp_el_time`/`vp_varme_time`/`vp_rumvarme_time`, `vp_scop_1_aar`, `vp_scop_10_aar` og `binary_sensor.vp_afrimning`, `vp_ventil_varmt_vand`, `vp_varmt_vand_engangshaevning`, `vp_dagperiode`.
 
 **Solvarme** (begge anlæg, når en solfanger-sensor er sat; NIBE bruger BT53/BT54 som standard): `sensor.vp_sol_delta_t`, `vp_sol_status`, `vp_solvarme_timer_i_dag`, `vp_solfanger_max_24_t` og `binary_sensor.vp_solvarme_aktiv` (start/stop-ΔT fra NIBE, ellers 8/4 K).
 
 **Spejlede hjælpere:** findes `input_boolean.vp_smart_prisstyring`, `vp_ude`, `vp_natsaenkning` (m.fl.), følger de integrationens kontakter begge veje, så kort og automationer der peger på dem virker uændret.
 
-**Migrering fra NIBE-hjælpersetup:** ved første start overtages værdierne; rum i trin omregnes (`vp_rum_dag_basis` → basisforskydning, nat/tillæg/fradrag/veto med K pr. trin), og SCOP-start tages fra `vp_scop_start_varme/el`. Dashboardet til NIBE laves med `python3 tools/nibe_dashboard.py` (oversætter ebusd-entiteter og fjerner kort, anlægget ikke har).
+Dashboardet til NIBE laves med `python3 tools/nibe_dashboard.py` (oversætter ebusd-entiteter og fjerner kort, anlægget ikke har).
 
 ## Forudsætninger
 - Home Assistant med **MQTT** og **ebusd** (MQTT-integration slået til), så sensorer som `sensor.heating_ebusd_hmu_flowtemp` og `sensor.heating_ebusd_700_z1daytemp` findes. Skrivning sker på `ebusd/<kreds>/<parameter>/set`.
@@ -96,18 +99,10 @@ Ekstra entiteter med NIBE (samme id'er som et tidligere NIBE-hjælpersetup, så 
 2. *Indstillinger → Enheder & tjenester → Tilføj integration → Vaillant smartstyring*. Standardværdierne passer til `ebusd`, kreds `700` og præfikset `heating_ebusd`.
 3. Det er det hele. **Smart prisstyring er tændt fra start** og går forsigtigt i gang (se *Blød start* nedenfor). Vil du først se, hvad den ville gøre, så sluk `switch.vp_smart_prisstyring`. Så rører integrationen ikke VRC700's mål.
 
-## Migrering fra det gamle hjælper-setup
-Ved første start overtager integrationen værdierne fra de gamle hjælpere (`input_number.vp_…`, `input_boolean.vp_…`, `input_datetime.vp_…`, `input_select.vp_…`, `input_text.vp_…`), herunder sidste legionella, SCOP-startpunkt og pumpe-flowkort. Rækkefølgen:
-1. Tag en backup. Sluk de gamle `varmepumpe_…`-automationer.
-2. Slet de gamle **sensor-hjælpere** (skabelon, integral, forbrugsmåler, statistik med "VP" i navnet). De har samme entity_id som integrationens sensorer. **Behold `input_…`-hjælperne**, for dem importeres der fra.
-3. Installér integrationen og tilføj den. Loggen skriver "Importerede N værdier fra det gamle vp_-hjælpersetup".
-   Tællerne (målt el/varme/omkostning, dag/måned/år og 24 t-vinduer) fortsætter fra recorderens historik. Sensorerne har samme entity_id og state_class som før, så historik og langtidsstatistik fortsætter uden afbrud.
-4. Når alt kører, sletter du `input_…`-hjælperne, `script.vp_…` og de gamle automationer.
-
 ## Blød start
 - **Basis fra VRC700:** Ved første start sættes *VP rum dag basis*, *rum nat basis* og *varmt vand basis* til det, VRC700 står på (`Z1DayTemp`, `Z1NightTemp`, `HwcTempDesired`). Der skrives intet, før de er hentet. Har du allerede sat basisværdier, beholdes de.
 - **Indkøring:** Afvigelserne fra basis (pristillæg/-fradrag og MPC-planens forskydning) starter ved 25 % og vokser til fuld styrke over *VP indkøring dage* (standard 21). Det går hurtigere, hvis varmebehovsmodellen bliver sikker før tid. Sensoren `VP indkøring` viser den aktuelle styrke i %. Sæt dagene til 0 for at styre med fuld styrke med det samme.
-- **Små skridt:** Rummålene flyttes højst 0,5 °C pr. 30 min, også efter indkøringen. Fravær, pause og fejlsikring slår igennem med det samme.
+- **Små skridt:** Rummålene flyttes højst 0,5 °C pr. 30 min (1 °C, når planen flytter målet), også efter indkøringen. Fravær, pause og fejlsikring slår igennem med det samme.
 
 Entiteterne hedder `sensor.vp_…`, `number.vp_…`, `switch.vp_…`, `select.vp_…`, `time.vp_…`, `text.vp_…` (fast `entity_id`, uafhængigt af enhedsnavn).
 
@@ -128,7 +123,7 @@ Kort der var bundet til en bestemt installation (egne målemodeller, specifikke 
 ## Test
 ```
 pip install pytest-homeassistant-custom-component paho-mqtt
-pytest            # 94 tests: ren logik + integration i HA-kerne
+pytest            # ren logik + integration i HA-kerne
 ```
 
 ## Licens

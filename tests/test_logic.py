@@ -20,6 +20,28 @@ def day(prices_by_hour):
             s.append(L.Slot(a, a + timedelta(minutes=15), pr))
     return s
 
+class ShiftTests(unittest.TestCase):
+    P = {"min_rumtemp": 19, "max_rumtemp": 21}
+
+    def test_target_may_leave_the_comfort_band(self):
+        self.assertEqual(L.shifted_target(20.5, 2, 20.4, self.P), 22.5)
+        self.assertEqual(L.shifted_target(20.5, -2, None, self.P), 18.5)
+
+    def test_measured_room_sets_the_limits(self):
+        self.assertEqual(L.shifted_target(20.5, 2, 21.0, self.P), 20.5)     # over max: ingen hævning
+        self.assertEqual(L.shifted_target(20.5, -2, 21.0, self.P), 18.5)
+        self.assertEqual(L.shifted_target(20.5, -2, 18.9, self.P), 20.5)    # under min: ingen sænkning
+
+    def test_correction_follows_the_plan_error(self):
+        k = 8.0 / 0.5                                                        # 16 K rummål pr. K/t fejl
+        self.assertEqual(L.correct_by_plan(-1.0, 0.03, k), (-1.0, 0.03))      # for lille til et trin
+        corr, rest = L.correct_by_plan(-1.0, 0.05, k)                        # bliver varmere end planlagt
+        self.assertEqual(corr, -1.5)
+        self.assertAlmostEqual(rest, 0.05 - 0.5 / k)
+        self.assertEqual(L.correct_by_plan(-1.0, -0.05, k)[0], -0.5)
+        self.assertEqual(L.correct_by_plan(-4.0, 0.05, k), (-4.0, 0.05))      # ved grænsen
+
+
 class CopTests(unittest.TestCase):
     def test_cop_falls_with_cold_and_high_flow(self):
         self.assertAlmostEqual(L.cop_at(7, 45), 4.1 * 0.96 / 0.96, delta=0.2)
@@ -208,13 +230,6 @@ class AwayTests(unittest.TestCase):
         h = L.reheat_hours(3, 8, 0.3, 9, 18, 0)             # 24 kWh ekstra, 9−5,4 = 3,6 kW til overs
         self.assertAlmostEqual(h, 24 / 3.6 * 1.25 + 0.5, delta=0.1)
         self.assertGreater(L.reheat_hours(3, 8, 0.3, 9, 18, -10), h)
-
-    def test_legionella_due(self):
-        P2 = {**P, "legionella_interval": 7, "legionella_vindue": 1}
-        home = NOW + timedelta(days=5)
-        self.assertTrue(L.legionella_due(None, home, P2))
-        self.assertFalse(L.legionella_due(NOW, home, P2))
-        self.assertTrue(L.legionella_due(NOW - timedelta(days=2), home, P2))
 
     def test_water_until_arrival(self):
         slots = [L.Slot(NOW + timedelta(minutes=15 * i), NOW + timedelta(minutes=15 * (i + 1)),

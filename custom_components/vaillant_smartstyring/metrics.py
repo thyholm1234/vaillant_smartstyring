@@ -1,26 +1,33 @@
 """Målere uden HA-afhængigheder: Riemann-integration, periodetællere og glidende vindue.
 
-Erstatter de tidligere helpere ``integration``, ``utility_meter`` og ``statistics``.
+Svarer til HA's ``integration``, ``utility_meter`` og ``statistics``.
 """
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime
 
 
 class Integrator:
-    """Venstre Riemann-sum (som HA's ``integration`` med method=left). Værdi i enhed·time."""
+    """Venstre Riemann-sum (som HA's ``integration`` med method=left). Værdi i enhed·time.
+
+    Mangler målingen (udfald eller genstart), holdes sidste værdi højst ``MAX_GAP``; derefter tælles intet.
+    """
+    MAX_GAP = 1800.0    # s
 
     def __init__(self) -> None:
         self.total = 0.0
         self.last_ts: float | None = None
         self.last_val: float | None = None
+        self.gap = 0.0      # s siden sidste måling
 
     def update(self, ts: float, val: float | None) -> float:
         if self.last_ts is not None and self.last_val is not None and ts > self.last_ts:
-            self.total += self.last_val * (ts - self.last_ts) / 3600
+            held = min(ts - self.last_ts, max(self.MAX_GAP - self.gap, 0.0))
+            self.total += self.last_val * held / 3600
+            self.gap += ts - self.last_ts
         if val is not None or self.last_ts is None:
-            self.last_val = val
+            self.last_val, self.gap = val, 0.0
         self.last_ts = ts
         return self.total
 
@@ -73,29 +80,21 @@ class PeriodMeter:
     def __init__(self, cycle: str) -> None:
         self.cycle, self.key, self.base = cycle, None, None
         self.value: float | None = None
-        self.carry: float | None = None   # overtaget fra en tidligere måler i samme periode
-
-    def continue_from(self, now: datetime, value: float) -> None:
-        """Fortsæt en anden målers værdi for indeværende periode (fx efter migrering)."""
-        self.key, self.base, self.value, self.carry = period_key(now, self.cycle), None, value, value
 
     def update(self, now: datetime, source: float | None) -> float | None:
         if source is None:
             return self.value
         k = period_key(now, self.cycle)
-        if self.base is None and self.carry is not None and self.key == k:
-            self.base = source - self.carry          # fortsæt den overtagne værdi
-        self.carry = None
         if self.base is None or self.key != k or source < self.base:  # ny periode eller nulstillet kilde
             self.key, self.base = k, source
         self.value = round(source - self.base, 4)
         return self.value
 
     def dump(self) -> dict:
-        return {"k": self.key, "b": self.base, "v": self.value, "c": self.carry}
+        return {"k": self.key, "b": self.base, "v": self.value}
 
     def load(self, d: dict) -> None:
-        self.key, self.base, self.value, self.carry = d.get("k"), d.get("b"), d.get("v"), d.get("c")
+        self.key, self.base, self.value = d.get("k"), d.get("b"), d.get("v")
 
 
 class Window:

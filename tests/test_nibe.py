@@ -169,10 +169,10 @@ async def test_shadow_mode_writes_nothing_and_mirrors_basis(hass, nibe_setup):
     calls.clear()
     await coord.async_refresh()
     assert calls == []                                                 # skyggedrift: intet skrives
-    hass.states.async_set(f"number.{D}_offset", "3")                  # ændret i myUplink-appen
     coord._state_since = dt_util.utcnow() - timedelta(minutes=5)
     coord._nibe_active = False                                         # tilbageskrivning er sket
     coord._sent = {k: (v, t - 900) for k, (v, t) in coord._sent.items()}
+    hass.states.async_set(f"number.{D}_offset", "3")                  # ændret i myUplink-appen
     await coord.async_refresh()
     assert coord.p["basis_forskydning"] == 3.0
     assert calls == []
@@ -236,22 +236,13 @@ async def test_hot_water_now_forces_charge(hass, nibe_setup):
     assert coord._force_until is None
 
 
-async def test_import_from_old_nibe_helpers_and_mirror(hass):
+async def test_mirrors_input_booleans_both_ways(hass):
     _prices(hass)
     _nibe(hass)
     _fake_services(hass)
     s = hass.states.async_set
-    s("input_number.vp_rum_dag_basis", "2.0")            # trin
-    s("input_number.vp_rum_nat_basis", "0.0")
-    s("input_number.vp_rum_billig_tillaeg", "1.0")
-    s("input_number.vp_veto_forskydning", "4.0")
-    s("input_number.vp_vand_hysterese", "6.0")
-    s("input_number.vp_scop_start_varme", "45249")
-    s("input_number.vp_scop_start_el", "9269")
-    s("input_boolean.vp_smart_prisstyring", "off")
-    s("input_boolean.vp_natsaenkning", "on")
     s("input_boolean.vp_ude", "off")
-    s("input_text.vp_uge_mandag", "06:00-21:00")
+    s("input_boolean.vp_natsaenkning", "on")
     calls = []
 
     async def ib(call):
@@ -260,16 +251,10 @@ async def test_import_from_old_nibe_helpers_and_mirror(hass):
     hass.services.async_register("input_boolean", "turn_on", ib)
     hass.services.async_register("input_boolean", "turn_off", ib)
     entry, coord = await _start(hass)
-    p = coord.p
-    assert p["basis_forskydning"] == 2.0
-    assert p["rum_dag_basis"] == 21                         # °C-basis bevares
-    assert p["rum_nat_basis"] == 20.0                       # 21 + (0 − 2)·0,4 = 20,2 → 20
-    assert p["rum_billig_tillaeg"] == 0.5                   # 1 trin · 0,4 K
-    assert p["veto_temp"] == 22.0                           # 21 + (4 − 2)·0,4 = 21,8 → 22
-    assert p["vand_hysterese"] == 6.0
-    assert coord.sw["natsaenkning"] and not coord.sw["smart_prisstyring"]
-    assert coord.texts["uge_mandag"] == "06:00-21:00"
-    assert coord.scop_start == {"yh": 45249 - 9269, "eh": 9269, "yw": 0.0, "ew": 0.0}
+    assert hass.states.get("input_boolean.vp_natsaenkning").state == "off"    # integrationens værdi vinder ved start
+    s("input_boolean.vp_natsaenkning", "on")
+    await hass.async_block_till_done()
+    assert coord.sw["natsaenkning"]
     # opstart/gendannelse (ingen tidligere tilstand) overtages ikke
     hass.states.async_remove("input_boolean.vp_ude")
     await hass.async_block_till_done()
@@ -416,7 +401,6 @@ async def test_legionella_runs_in_shadow_mode(hass, nibe_setup):
 
 async def test_interrupted_legionella_restarts_after_reboot(hass):
     """Genstart midt i legionella: låsen slippes, og forsøget nulstilles, så den kører igen."""
-    from custom_components.vaillant_smartstyring.coordinator import VaillantCoordinator
     _prices(hass)
     _nibe(hass)
     now = dt_util.now()

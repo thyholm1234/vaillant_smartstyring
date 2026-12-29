@@ -120,11 +120,11 @@ async def test_smart_control_writes_targets(hass, setup, mqtt_mock):
     await hass.async_block_till_done()
     assert hass.states.get("sensor.vp_prisniveau").state == "billig"
     assert hass.states.get("sensor.vp_styringstilstand").state == "billig"
-    # fuld styrke ønsker 22/19, men rummet flyttes højst 0,5 K ad gangen fra VRC700's 20/17
-    assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] == "20.5"
-    assert published(mqtt_mock, "ebusd/700/Z1NightTemp/set")[-1] == "17.5"
+    # fuld styrke ønsker 22/19: straks fra VRC700's 20/17 op til basis 21/18, resten 0,5 K ad gangen
+    assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] == "21"
+    assert published(mqtt_mock, "ebusd/700/Z1NightTemp/set")[-1] == "18"
     assert published(mqtt_mock, "ebusd/700/HwcTempDesired/set")[-1] == "55"
-    assert hass.states.get("sensor.vp_mal_rum_dag").state == "20.5"
+    assert hass.states.get("sensor.vp_mal_rum_dag").state == "21.0"
 
 
 async def test_pause_and_off_state(hass, setup, mqtt_mock):
@@ -258,7 +258,7 @@ async def test_advice_and_load_slope_outputs_exist(hass, setup, mqtt_mock):
 async def test_two_node_plan_and_tank_outputs(hass, setup, mqtt_mock):
     coord = hass.data[DOMAIN][setup.entry_id]
     await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_brug_vrc_rumfoeler"}, blocking=True)
-    coord.rc = {"two": True, "ca": 1.5, "h": 1.0, "cm": 8.0, "cap1": 8.0, "gain": 0.4, "windows": 40}
+    coord.rc = {"two": True, "ca": 1.5, "h": 1.0, "cm": 8.0, "gain": 0.4, "windows": 40}
     await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_smart_prisstyring"}, blocking=True)
     await coord.async_refresh()
     await hass.async_block_till_done()
@@ -269,43 +269,6 @@ async def test_two_node_plan_and_tank_outputs(hass, setup, mqtt_mock):
     assert st.get("sensor.vp_laering_husmodel").state == "2-knude"
     assert float(st.get("sensor.vp_laering_vand_afkoling").state) > 0
     assert st.get("sensor.vp_laering_vand_tillid") is not None
-
-
-async def test_imports_old_helper_setup(hass, mqtt_mock):
-    """Første start med det gamle hjælper-setup: værdier og tilstand overtages."""
-    _prices(hass)
-    _ebus(hass)
-    s = hass.states.async_set
-    s("input_number.vp_rum_dag_basis", "18.0")
-    s("input_number.vp_min_rumtemp", "16.5")
-    s("input_number.vp_netabonnement_dinel", "62.5")
-    s("input_number.vp_bagud_graense", "-9999")            # udenfor grænser: springes over
-    s("input_boolean.vp_legionella", "on")
-    s("input_datetime.vp_vand_frist_1", "06:30:00")
-    s("input_datetime.vp_legionella_sidst", "2026-12-15 03:19:03")
-    s("input_select.vp_flow_maal_type", "Fast l/h")
-    s("input_text.vp_pumpe_flow_kort", "25:854,50:1447")
-    for k, v in (("varme_rum", "100"), ("el_rum", "40"), ("varme_vand", "20"), ("el_vand", "10")):
-        s(f"input_number.vp_scop_start_{k}", v)
-    entry = MockConfigEntry(domain=DOMAIN, data={**DEFAULTS, "poll_ebusd": False})
-    entry.add_to_hass(hass)
-    with patch("asyncio.sleep", _fast):
-        assert await hass.config_entries.async_setup(entry.entry_id)
-        await hass.async_block_till_done()
-    st = hass.states
-    coord = hass.data[DOMAIN][entry.entry_id]
-    assert st.get("number.vp_rum_dag_basis").state == "18.0"            # fra gammelt setup, ikke VRC700 (20)
-    assert st.get("number.vp_rum_nat_basis").state == "17.0"            # findes ikke gammelt: fra VRC700
-    assert st.get("number.vp_min_rumtemp").state == "16.5"
-    assert st.get("number.vp_netabonnement").state == "62.5"
-    assert st.get("number.vp_bagud_graense").state == "-300"
-    assert st.get("switch.vp_legionella").state == "on"
-    assert st.get("time.vp_vand_frist_1").state == "06:30:00"
-    assert st.get("select.vp_flow_maal_type").state == "Fast l/h"
-    assert coord.leg_last is not None and coord.leg_last.tzinfo is not None
-    assert coord.pump_card == {25: 854.0, 50: 1447.0}
-    assert coord.scop_start == {"yh": 100.0, "eh": 40.0, "yw": 20.0, "ew": 10.0}
-    await hass.config_entries.async_unload(entry.entry_id)
 
 
 async def test_buttons(hass, setup, mqtt_mock):
@@ -335,7 +298,7 @@ async def test_away_with_arrival(hass, setup, mqtt_mock, freezer):
         await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.vp_mpc_planlaegning"}, blocking=True)
         await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.vp_ude"}, blocking=True)
         await hass.async_block_till_done()
-        assert st.get("switch.vp_ude").attributes["friendly_name"] == "VP fravær"
+        assert st.get("switch.vp_ude").attributes["friendly_name"].endswith("VP fravær")
         assert st.get("sensor.vp_styringstilstand").state == "ude"
         assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["off"]           # brugsvand slukket
         assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] == "15"          # fraværstemperatur
@@ -463,17 +426,16 @@ async def test_away_savings_shown(hass, setup, mqtt_mock):
     assert a["besparelse_kr"] > 0
 
 
-async def test_recover_after_arrival_holds_until_cheap(hass, setup, mqtt_mock):
-    """Efter hjemkomst holdes basis − 1,5 K, til prisniveauet er billigt (højst et døgn)."""
+async def test_recover_after_arrival_holds_while_expensive(hass, setup, mqtt_mock):
+    """Efter hjemkomst holdes basis − 1,5 K, mens prisniveauet er dyrt (højst et døgn)."""
     coord = hass.data[DOMAIN][setup.entry_id]
     st = hass.states
     with patch("asyncio.sleep", _fast):
         await coord._away_end()                                   # som ved hjemkomst
     assert coord.away["recover_until"] is not None
     now = dt_util.now()
-    assert coord._recover_cap(now, "normal", "normal", 20.0, 17.0) == (18.5, 17.0)   # dagbasis 20 − 1,5
-    assert coord._recover_cap(now, "dyr", "dyr", 21.0, 21.0) == (18.5, 18.5)
-    assert coord._recover_cap(now, "billig", "billig", 21.0, 18.0) == (21.0, 18.0)  # billig strøm: slip
+    assert coord._recover_cap(now, "dyr", "dyr", 21.0, 17.0) == (18.5, 17.0)         # dagbasis 20 − 1,5
+    assert coord._recover_cap(now, "normal", "normal", 20.0, 17.0) == (20.0, 17.0)   # ikke dyrt: slip
     assert coord.away["recover_until"] is None
     assert st.get("number.vp_fravaer_ankomst_under").state == "1.5"
 
@@ -535,7 +497,7 @@ async def _start(hass, entry):
 async def test_room_deviation_is_measured_against_setpoint(hass, mqtt_mock):
     coord = await _start(hass, _entry_with_room_sensor(hass))
     coord.history, coord._hour, coord._learn_ts = [], type(coord._hour)(), None
-    b = {"kompressor": True, "varmeeffekt": 4.0, "varmeeffekt_rum": 4.0}
+    b = {"kompressor": True, "varmeeffekt": 4.0, "varmeeffekt_rum": 4.0, "maalt": True}
     start = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
     for k in range(14):     # en hel time + skiftet til næste
         coord._learn({}, b, start + timedelta(minutes=5 * k), 5.0, 21.5, {"price": 1.0})
@@ -563,6 +525,7 @@ async def test_drops_room_data_saved_by_older_versions(hass, hass_storage, mqtt_
 
 async def test_room_correction_lowers_target_at_most_every_two_hours(hass, mqtt_mock):
     coord = await _start(hass, _entry_with_room_sensor(hass))       # huset er 21,5 °C
+    coord._shift_on = False                                         # uden MPC-plan
     now = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
     coord.room_corr, coord.room_corr_at = 0.0, None
     base = coord._tin_set(now)
@@ -598,3 +561,177 @@ async def test_room_correction_can_be_set_as_starting_point(hass, mqtt_mock):
     await hass.async_block_till_done()
     assert coord.room_corr == -2.5 and coord.room_corr_at is not None
     assert float(hass.states.get("sensor.vp_rum_korrektion").state) == -2.5
+
+
+# ---------------------------------------------------------------- planen flytter VRC700's rummål
+ALLOWED = {"ebusd/700/Z1DayTemp/set", "ebusd/700/Z1NightTemp/set", "ebusd/700/HwcTempDesired/set"}
+
+
+async def test_plan_moves_only_the_vrc700_targets(hass, mqtt_mock):
+    """Planens forskydning skrives som rummål, og styringen skriver ikke til andre parametre."""
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    hass.states.async_set(ROOM, "20.0")
+    coord.p.update(indkoering_dage=0, plan_max_forskydning=2)
+    coord.room_corr, coord._slew, coord._plan_key = -1.0, {}, None
+    # kun de næste to timer er billige: varmen skal hentes nu
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hass.states.async_set("sensor.stromligning_current_price_vat", "0.2", {"prices": [
+        {"start": (now + timedelta(hours=h)).isoformat(), "end": (now + timedelta(hours=h + 1)).isoformat(),
+         "price": 0.1 if h < 2 else 4.0} for h in range(-6, 24)]})
+    coord._state = None
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    step = coord._plan_offset(dt_util.now())[1]
+    assert step.shift == 2.0 and coord._shift_on
+    assert hass.states.get("sensor.vp_plan_status").state == "ok"
+    assert hass.states.get("sensor.vp_plan").attributes["timeline"][0]["forskydning"] == 2.0
+    # basis 20 + højst 1 K pr. 30 min + korrektion −1
+    assert published(mqtt_mock, "ebusd/700/Z1DayTemp/set")[-1] in ("20", "21")
+    written = {c.args[0] for c in mqtt_mock.async_publish.call_args_list if c.args[0].endswith("/set")}
+    assert written <= ALLOWED
+
+
+async def test_max_shift_zero_gives_the_old_mapping(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_plan_max_forskydning", "value": 0},
+                                   blocking=True)
+    await hass.async_block_till_done()
+    assert coord._actuator() is None and not coord._shift_on
+    assert coord.plan_steps and all(s.shift is None for s in coord.plan_steps)
+
+
+async def test_plan_error_is_averaged_and_corrected(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    now = dt_util.now()
+    pred = {"i": 100, "temp": 20.0, "shift": 1.0, "gain": 0.5, "cap": 5.0}
+    hour = {"off": 1.0, "hwc": 0.0, "coverage": 1.0}
+    coord.plan_bias, coord._pred_prev = 0.0, dict(pred)
+    coord._observe_plan_error(100, hour, now, 20.24)
+    assert coord.plan_bias == pytest.approx(0.01)
+    coord.plan_bias, coord._pred_prev = 0.0, dict(pred)
+    coord._observe_plan_error(100, {**hour, "off": 0.0}, now, 19.9)      # målet blev ikke flyttet: 0,1 K mindre ventes
+    assert coord.plan_bias == pytest.approx(0.0)
+    for bad in ({**hour, "hwc": 0.5}, {**hour, "coverage": 0.7}):
+        coord._pred_prev = dict(pred)
+        coord._observe_plan_error(100, bad, now, 25.0)
+        assert coord.plan_bias == pytest.approx(0.0)
+    # korrektionen følger planens fejl, ikke afstanden til målet
+    coord._shift_on, coord.room_corr, coord.room_corr_at = True, 0.0, None
+    base = coord._tin_set(now)
+    assert coord._correct_room(now, "normal", "ok", base + 0.9, base + 2, base + 2) == (base + 2, base + 2)
+    coord.plan_bias = 1.0
+    assert coord._correct_room(now, "normal", "ok", base, base + 2, base + 2) == (base + 1.5, base + 1.5)
+
+
+async def test_capacity_setting_is_used_until_there_is_data(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    coord.demand.n = 500                                    # mange timer, men uden rumtemperatur
+    assert coord._plan_params()["cap"] == coord.p["plan_kapacitet"]
+    coord.fit = {"cap": 11.0, "gain": 0.7}
+    assert coord._plan_params()["cap"] == 11.0 and coord._actuator().gain == 0.7
+
+
+# ---------------------------------------------------------------- robusthed
+async def test_backtests_keep_the_newest_days(hass, setup):
+    """90 dages historik: gamle døgn må ikke regnes igen og fortrænge de nyeste."""
+    coord = hass.data[DOMAIN][setup.entry_id]
+    h0 = int(dt_util.start_of_local_day().timestamp() // 3600) - 24 * 80
+    rows = [{"i": h0 + k, "q": 3.0, "need": 3.0, "cop": 3.5, "price": 1.0 + (k % 24) / 24, "off": 0.0, "x": None}
+            for k in range(24 * 80)]
+    coord.history, coord.bt_days = rows, []
+    await coord._run_backtests(rows)
+    days = [d["d"] for d in coord.bt_days]
+    assert len(days) >= 79 and days == sorted(days)
+    before = list(days)
+    await coord._run_backtests(rows)
+    assert [d["d"] for d in coord.bt_days] == before
+
+
+async def test_missing_power_data_is_not_zero_heat(hass, setup):
+    coord = hass.data[DOMAIN][setup.entry_id]
+    coord.history, coord._hour, coord._learn_ts = [], type(coord._hour)(), None
+    kwh = coord.cop_learner.kwh
+    b = {"kompressor": True, "varmeeffekt": 1.0, "varmeeffekt_rum": 1.0, "maalt": False}
+    start = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    for k in range(14):
+        coord._learn({"power": 1.0, "flowtemp": 35.0}, b, start + timedelta(minutes=5 * k), 5.0, None, {"price": 1.0})
+    assert coord.history[-1]["q"] is None and coord.cop_learner.kwh == kwh
+
+
+async def test_deicing_is_not_hot_water(hass, setup):
+    coord = hass.data[DOMAIN][setup.entry_id]
+    b = {"kompressor": True, "varmeeffekt": 1.0, "varmeeffekt_rum": 1.0, "maalt": True}
+    for status, want in (("heat_compressor_active", False), ("deicing_active", False),
+                         ("hwc_compressor_active", True), ("deicing_active", True), ("", False)):
+        coord._learn({"status": status}, b, dt_util.now(), 5.0, None, {"price": 1.0})
+        assert coord._was_hwc is want, status
+
+
+async def test_silent_room_sensor_is_dropped(hass, mqtt_mock, freezer):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    assert coord._room_measured() == 21.5
+    freezer.tick(timedelta(hours=7))
+    assert coord._room_measured() is None
+    hass.states.async_set(ROOM, "nan")
+    assert coord._room_measured() is None
+
+
+async def test_old_forecast_runs_out(hass, setup):
+    coord = hass.data[DOMAIN][setup.entry_id]
+    now = dt_util.now()
+    coord.forecast_temps = [(now + timedelta(hours=h), float(h)) for h in range(-10, 3)]
+    coord._drop_past_forecast(now)
+    assert coord.forecast_min == 0.0
+    coord._drop_past_forecast(now + timedelta(hours=12))
+    assert coord.forecast_temps == [] and coord.forecast_min is None
+
+
+def test_plan_hours_across_dst():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from custom_components.vaillant_smartstyring.coordinator import _hours_from
+    tz = ZoneInfo("Europe/Copenhagen")
+    hrs = _hours_from(datetime(2027, 3, 27, 23, tzinfo=tz), 6)          # sommertid starter 28/3 kl. 2
+    assert [h.hour for h in hrs] == [23, 0, 1, 3, 4, 5]
+    assert {b.timestamp() - a.timestamp() for a, b in zip(hrs, hrs[1:])} == {3600.0}
+
+
+async def test_unavailable_switch_state_does_not_turn_control_off(hass, mqtt_mock):
+    from homeassistant.core import State
+    from pytest_homeassistant_custom_component.common import mock_restore_cache
+    mock_restore_cache(hass, [State("switch.vp_smart_prisstyring", "unavailable"), State("switch.vp_vand_plan", "on")])
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    assert coord.sw["smart_prisstyring"] and coord.sw["vand_plan"]
+
+
+async def test_reload_stops_running_jobs(hass, mqtt_mock):
+    """En legionella i gang afbrydes ved genindlæsning og må starte forfra med det samme."""
+    entry = _entry_with_room_sensor(hass)
+    coord = await _start(hass, entry)
+    coord.spawn(coord._legionella_run(dt_util.now()))
+    await _orig_sleep(0)
+    assert coord._tasks and coord.leg_attempt is not None
+    with patch("custom_components.vaillant_smartstyring.coordinator.mqtt.async_publish"):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not coord._tasks and coord.leg_attempt is None and not coord._charging
+
+
+async def test_hot_water_now_restores_mode_when_interrupted(hass, hass_storage, mqtt_mock):
+    entry = _entry_with_room_sensor(hass)
+    coord = await _start(hass, entry)
+    hass.states.async_set(f"sensor.{EP}_700_hwcopmode", "auto")
+    coord.spawn(coord.async_hot_water_now())
+    for _ in range(20):
+        await _orig_sleep(0)
+    assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["day"]
+    assert coord.hwc_day_prev == "auto"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["day", "auto"]
+
+
+async def test_hot_water_mode_is_restored_after_restart(hass, hass_storage, mqtt_mock):
+    entry = _entry_with_room_sensor(hass)
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = {"version": STORE_VERSION, "key": key, "data": {"hwc_day_prev": "auto", "x_mod_setpunkt": True}}
+    coord = await _start(hass, entry)
+    assert published(mqtt_mock, "ebusd/700/HwcOpMode/set") == ["auto"] and coord.hwc_day_prev is None

@@ -1,10 +1,8 @@
-"""Afledte målinger (COP, SCOP, flow, pumpemodel …). Ren Python, portet fra de tidligere template-sensorer.
+"""Afledte målinger (COP, SCOP, flow, pumpemodel …). Ren Python.
 
 ``x`` er rå ebusd-værdier (float | str | None) med korte nøgler, se coordinator.RAW.
 """
 from __future__ import annotations
-
-from datetime import datetime
 
 # Timer pr. 1 °C udetemperatur-bin for et dansk normalår (Open-Meteo 2014-2024, Midtjylland).
 SCOP_BINS = {-12: 1, -11: 0, -10: 2, -9: 3, -8: 6, -7: 5, -6: 16, -5: 23, -4: 54, -3: 76, -2: 138, -1: 167,
@@ -34,6 +32,7 @@ def basic(x: dict, price: float | None, price_mean: float | None) -> dict:
         "elomkostningsrate": round(c * (price or 0), 3),
         "referenceomkostningsrate": round(c * (price_mean or 0), 3),
     }
+    out["maalt"] = f(x.get("yield")) is not None and f(x.get("power")) is not None   # False: 0 betyder "ukendt"
     out["varmeeffekt_rum"] = out["varmeeffekt"] if x.get("pumpstate") == "on" else 0
     return out
 
@@ -144,7 +143,7 @@ def derived(x: dict, b: dict, m: dict, p: dict, ctx: dict) -> dict:
     bal = p["balancetemperatur"]
     o["malt_rumvarme_pr_doegn"] = round(rv24 / cov, 1) if rv24 is not None and cov > 0 else None
     o["malt_varmetab_pr_grad"] = None
-    if rv24 is not None and cov > 0 and ude24 is not None and bal - ude24 != 0:
+    if rv24 is not None and cov > 0 and ude24 is not None and bal - ude24 >= 3:   # tæt på balancepunktet siger tallet intet
         o["malt_varmetab_pr_grad"] = round((rv24 / (24 * cov)) * 1000 / (bal - ude24))
 
     # flow
