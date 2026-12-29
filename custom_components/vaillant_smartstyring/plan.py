@@ -109,6 +109,9 @@ def _interp(v: list[float], pos: float) -> float:
     return v[i] * (1 - f) + v[i + 1] * f
 
 
+KEEP_GAIN = 0.02            # kr: så meget skal et skift af rummålet mindst spare
+
+
 Option = tuple[float, float, "float | None"]     # (varme kWh, el kWh, forskydning af målet K)
 
 
@@ -143,13 +146,15 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
          qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
          step: float = 0.1, nq: int = 10, load_slope: float = LOAD_SLOPE,
          load_knee: float = LOAD_KNEE, bounds: list[tuple[float, float, float]] | None = None,
-         act: Actuator | None = None, drops: list[float] | None = None) -> list[PlanStep]:
+         act: Actuator | None = None, drops: list[float] | None = None,
+         prev: float | None = None, keep: float = KEEP_GAIN) -> list[PlanStep]:
     """Optimal plan for de givne timer. ``cap`` kWh/K, ``a`` kW/K, ``qmax``/``qmin`` kWh varme/time.
 
     ``bounds``: valgfri (lo, hi, komfortvægt) pr. time. Grænsen gælder temperaturen ved timens slut,
     komfortvægten afvigelsen ved timens start. Bruges til fravær: lav bund og ingen komfortstraf
     indtil hjemkomst, derefter det normale bånd.
     ``drops``: valgfri natsænkning pr. time [K]; kun den nedre grænse sænkes, ``hi`` er uændret.
+    ``prev``: forskydningen lige nu. Den beholdes, også fra time til time, når et skift sparer mindre end ``keep`` kr.
     """
     if not hours:
         return []
@@ -170,12 +175,13 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
     # med ``act`` afhænger valgene ikke af x og kan regnes ud én gang pr. time
     fixed = [_options(h, qmin, qmax, nq, load_slope, load_knee, act, 0.0) for h in hours] if act else None
 
-    def choose(k: int, x: float) -> tuple[float, Option]:
+    def choose(k: int, x: float, held: float | None = None) -> tuple[float, Option]:
         h = hours[k]
         lk, hk, ck = hb[k]
         opts = fixed[k] if fixed else _options(h, qmin, qmax, nq, load_slope, load_knee, None, h.need + a * x)
         base = ck * _discomfort(x, act)
         best, bo = float("inf"), opts[0]
+        same: tuple[float, Option] | None = None
         for o in opts:
             q = o[0]
             xn = x + (q - h.need - a * x) / cap
@@ -189,7 +195,9 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
             c = (h.price + kwh_pen) * o[1] + base + pen + _interp(V[k + 1], (xn - lo) / step)
             if c < best:
                 best, bo = c, o
-        return best, bo
+            if held is not None and o[2] == held:
+                same = c, o
+        return same if same and same[0] <= best + keep else (best, bo)
 
     for k in range(N - 1, -1, -1):
         V[k] = [choose(k, x)[0] for x in xs]
@@ -197,7 +205,8 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
     out: list[PlanStep] = []
     x = min(max(x0, lo), hi)
     for k, h in enumerate(hours):
-        q, el, shift = choose(k, x)[1]
+        q, el, shift = choose(k, x, prev)[1]
+        prev = shift
         xn = min(max(x + (q - h.need - a * x) / cap, lo), hi)
         out.append(PlanStep(h.start, round(x, 3), round(xn, 3), round(q, 3), round(el, 3),
                             round(el * h.price, 3), h.price, h.cop, h.need, shift=shift))
@@ -219,7 +228,8 @@ def _bilinear(v: list[float], nm: int, na: int, fa: float, fm: float) -> float:
 def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: float, a: float, ca: float, cm: float,
             h: float, qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
             step: float = 0.25, nq: int = 8, load_slope: float = LOAD_SLOPE, load_knee: float = LOAD_KNEE,
-            act: Actuator | None = None, drops: list[float] | None = None) -> list[PlanStep]:
+            act: Actuator | None = None, drops: list[float] | None = None,
+            prev: float | None = None, keep: float = KEEP_GAIN) -> list[PlanStep]:
     """Som ``plan`` men med to tilstande (luft ``xa`` og masse ``xm``, se ``house.py``). Dynamisk programmering på 2D-gitter."""
     if not hours:
         return []
@@ -240,10 +250,11 @@ def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: floa
     V = [[0.0] * (na * nm) for _ in range(N + 1)]
     V[N] = [-(ca * xa + cm * xm) * avg for xa in xa_g for xm in xm_g]
 
-    def choose(k: int, xa: float, xm: float) -> tuple[float, Option, float, float]:
+    def choose(k: int, xa: float, xm: float, held: float | None = None) -> tuple[float, Option, float, float]:
         need, vn = hours[k].need, V[k + 1]
         fa, fm = p00 * xa + p01 * xm - g0 * need, p10 * xa + p11 * xm - g1 * need
         best, bo, ba, bm = float("inf"), opts[k][0], 0.0, 0.0
+        same: tuple[float, Option, float, float] | None = None
         for o, c in cost[k]:
             a1, m1 = fa + g0 * o[0], fm + g1 * o[0]
             if a1 > hi:
@@ -257,6 +268,10 @@ def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: floa
             c += _bilinear(vn, nm, na, (a1 - lo) / step, (m1 - mlo) / step)
             if c < best:
                 best, bo, ba, bm = c, o, a1, m1
+            if held is not None and o[2] == held:
+                same = c, o, a1, m1
+        if same and same[0] <= best + keep:
+            best, bo, ba, bm = same
         return best + comfort * _discomfort(xa, act), bo, ba, bm
 
     for k in range(N - 1, -1, -1):
@@ -265,7 +280,8 @@ def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: floa
     out: list[PlanStep] = []
     xa, xm = min(max(x0, lo), hi), min(max(xm0, mlo), mhi)
     for k, hh in enumerate(hours):
-        _c, (q, el, shift), a1, m1 = choose(k, xa, xm)
+        _c, (q, el, shift), a1, m1 = choose(k, xa, xm, prev)
+        prev = shift
         out.append(PlanStep(hh.start, round(xa, 3), round(a1, 3), round(q, 3), round(el, 3),
                             round(el * hh.price, 3), hh.price, hh.cop, hh.need, round(m1, 3), shift))
         xa, xm = a1, m1

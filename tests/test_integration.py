@@ -591,6 +591,28 @@ async def test_plan_moves_only_the_vrc700_targets(hass, mqtt_mock):
     assert written <= ALLOWED
 
 
+async def test_room_target_waits_for_the_sensor_after_a_restart(hass, mqtt_mock):
+    """Efter genstart er anlægget tit klar før rumføleren: rummålet røres ikke, før planen kan regnes."""
+    entry = _entry_with_room_sensor(hass)
+    hass.states.async_set(ROOM, "unavailable")
+    hass.states.async_set(f"sensor.{EP}_700_z1daytemp", "15.5")
+    hass.states.async_set(f"sensor.{EP}_700_z1nighttemp", "15.5")
+    coord = await _start(hass, entry)
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert (coord.data["target_day"], coord.data["target_night"]) == (15.5, 15.5)
+    assert not published(mqtt_mock, "ebusd/700/Z1DayTemp/set")
+    assert coord.room_corr == 0 and coord._slew == {}
+    hass.states.async_set(ROOM, "20.5")
+    coord.p.update(min_rumtemp=19, max_rumtemp=21)
+    await coord.async_refresh()
+    assert coord._shift_on and coord._startup_hold("normal", None) is None      # planen er klar: styringen tager over
+    coord._shift_on = False
+    assert coord._startup_hold("normal", None) == (15.5, 15.5)
+    coord._started_at -= timedelta(minutes=6)                                     # mangler føleren stadig: styr uden
+    assert coord._startup_hold("normal", None) is None
+
+
 async def test_night_drop_lowers_only_the_night_minimum(hass, mqtt_mock):
     coord = await _start(hass, _entry_with_room_sensor(hass))
     await hass.services.async_call("number", "set_value", {"entity_id": "number.vp_nat_min_fald", "value": 1},

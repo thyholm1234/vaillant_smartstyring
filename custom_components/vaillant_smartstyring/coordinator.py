@@ -36,6 +36,7 @@ HISTORY_HOURS = 24 * 90   # timer gemt til husmodel og efterbetragtning (matcher
 NIGHT_FIT_HOUR = 3         # huset læres hver nat efter dette klokkeslæt (eller ved næste mulighed)
 BT_DAYS = 100             # skal dække HISTORY_HOURS, ellers regnes de ældste døgn igen og igen og fortrænger de nyeste
 CHARGE_HYST = 5.0         # K: VRC700's ladehysterese (CylinderChargeHyst), når den ikke er læst endnu
+STARTUP_WAIT = timedelta(minutes=5)   # så længe ventes der efter opstart på rumføler og plan, før rummålet røres
 ROOM_STALE = timedelta(hours=6)   # rumføler uden livstegn så længe bruges ikke
 # NIBE: integratorer der i stedet følger NIBEs timetællere (rå nøgle i _raw)
 NIBE_COUNTERS = {"elforbrug_malt": "el_h", "varme_malt": "heat_h", "rumvarme_malt": "heat_hc_h"}
@@ -118,6 +119,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # MPC-plan og løbende backtest
         self.plan_steps: list[mpc.PlanStep] = []
         self._plan_key: tuple | None = None
+        self._started_at = dt_util.utcnow()
         self._plan_x0: float = 0.0
         self._plan_xm0: float | None = None      # massens afvigelse (2-knude-modellen)
         self.tank = learning.TankLearner()
@@ -688,6 +690,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             xm0 = self._plan_xm0 + 0.5 * (x0 - self._plan_x0)
         act = self._actuator() if (room is not None and bounds is None) else None
         drops = [self._night_drop_hour(h.start) for h in hours] if bounds is None else None
+        # forskydningen, der gælder nu: planen skifter kun, når det er pengene værd
+        last = self.plan_steps[0] if self.plan_steps else None
+        prev = last.shift if last and start - last.start <= timedelta(hours=1) else None
         key = (now.timestamp() // 900, round(x0, 1), round(xm0, 1), tuple(sorted(pp.items())), act, len(hours),
                drops and tuple(drops),
                hours[0].price, rc and (rc["ca"], rc["h"], rc["cm"]), away and (away[0].timestamp(), away[1]))
@@ -696,10 +701,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if rc:
             kw = {k: v for k, v in pp.items() if k != "cap"}
             self.plan_steps = await self.hass.async_add_executor_job(
-                lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], act=act, drops=drops, **kw))
+                lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], act=act, drops=drops, prev=prev, **kw))
         else:
             self.plan_steps = await self.hass.async_add_executor_job(
-                lambda: mpc.plan(hours, x0, bounds=bounds, act=act, drops=drops, **pp))
+                lambda: mpc.plan(hours, x0, bounds=bounds, act=act, drops=drops, prev=prev, **pp))
         self._plan_key = key
         return self.plan_steps
 
@@ -1068,8 +1073,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         t_dag, t_nat = self._recover_cap(now, state, level, t_dag, t_nat)
         t_vand = logic.water_target(state, self.sw["vand_plan"], self.lock_until, self.lock_target, now, p)
         t_dag, t_nat, t_vand = self._gentle(state, t_dag, t_nat, t_vand, now)
-        self._off_now = (t_dag - p["rum_dag_basis"]) if plan_off is not None else 0.0
-        t_dag, t_nat = self._correct_room(now, state, prot, room, t_dag, t_nat)
+        held = self._startup_hold(state, home_at)
+        if held:
+            t_dag, t_nat = held
+            self._slew = {}                    # næste trin regnes fra det, anlægget står på
+            self._off_now = t_dag - self.room_corr - p["rum_dag_basis"]
+        else:
+            self._off_now = (t_dag - p["rum_dag_basis"]) if plan_off is not None else 0.0
+            t_dag, t_nat = self._correct_room(now, state, prot, room, t_dag, t_nat)
 
         deadlines = []
         for key, tk in (("vand_frist_1", "vand_frist_1_temp"), ("vand_frist_2", "vand_frist_2_temp")):
@@ -1657,6 +1668,18 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._slew[key] = (new, at)
             out.append(new)
         return out[0], out[1], water
+
+    def _startup_hold(self, state: str, home_at: datetime | None) -> tuple[float, float] | None:
+        """Anlæggets egne rummål lige efter opstart, til rumføler og plan er klar.
+
+        Forbindelsen til anlægget er tit klar før rumføleren. Uden føler er der ingen plan, og de faste tillæg ville
+        kortvarigt flytte rummålet og starte kompressoren uden grund.
+        """
+        if self._shift_on or home_at or state not in logic.LEVELS or not self.sw["mpc_planlaegning"] \
+                or self._actuator() is None or dt_util.utcnow() - self._started_at > STARTUP_WAIT:
+            return None
+        day, night = (_num(self.hass, self.e(k)) for k in ("z1daytemp", "z1nighttemp"))
+        return (day, night) if day is not None and night is not None else None
 
     def _corr_active(self) -> bool:
         """Selvjustering kræver en valgt rumføler; NIBE styres med forskydning og er ikke omfattet."""

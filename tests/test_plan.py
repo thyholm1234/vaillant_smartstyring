@@ -54,7 +54,7 @@ class PlanTests(unittest.TestCase):
         pr = [0.5] * 8 + [2.3] * 5 + [1.0] * 11
         kw = {**KW, "lo": -1.0, "hi": 1.0, "cap": 4.5, "comfort": 0.2, "act": P.Actuator(0.55, 2.0)}
         s = P.plan(hours(pr, need=4.5), 0.0, **kw)
-        self.assertGreater(max(x.x_end for x in s), 0.2)
+        self.assertGreater(max(x.x_end for x in s), 0.15)
         self.assertLessEqual(max(x.x_end for x in s), 1.0 + 1e-6)
         # uden håndtag (NIBE) er straffen uændret
         self.assertEqual(P._discomfort(0.5, None), 0.25)
@@ -104,6 +104,21 @@ class ActuatorTests(unittest.TestCase):
         self.assertEqual({P._discomfort(x, self.ACT) for x in (-1.0, 0.0, 1.0)}, {0.0})
         self.assertGreaterEqual(min(s.x_end for s in a), -1.05)
         self.assertLessEqual(max(s.x_end for s in a), 1.0 + 1e-6)
+
+    def test_small_gains_do_not_move_the_target(self):
+        """Et skift skal spare mindst ``keep``; ellers beholdes forskydningen, også den der gælder nu."""
+        pr = [1.0, 1.03, 0.99, 1.02, 1.0, 1.04, 0.98, 1.01] * 3 + [4.0] * 4 + [1.0] * 4
+        rc = dict(a=0.3, ca=1.5, cm=8.0, h=1.0, qmax=9.0, lo=-1.0, hi=1.0, act=self.ACT)
+        for run in (lambda **k: P.plan(hours(pr), 0.3, act=self.ACT, **{**KW, "lo": -1.0, "hi": 1.0}, **k),
+                    lambda **k: P.plan_rc(hours(pr), 0.3, 0.3, **rc, **k)):
+            free, calm = run(keep=0.0), run()
+            n = [sum(a.shift != b.shift for a, b in zip(s, s[1:])) for s in (free, calm)]
+            self.assertLess(n[1], n[0])
+            self.assertTrue(any(s.shift < 0 for s in calm[24:28]))        # de dyre timer spares stadig
+            first = free[0].shift
+            near = next(s for s in (first + 0.5, first - 0.5) if s in self.ACT.shifts())
+            self.assertEqual(run(prev=near, keep=1e9)[0].shift, near)
+            self.assertEqual(run(prev=near, keep=0.0)[0].shift, first)
 
     def test_night_starts_and_ends_on_time(self):
         self.assertEqual(P._night(5, [0, 1, 1, 1, 0]), [0, 1, 1, 0, 0])     # begge sider af natten holder dagens grænse
