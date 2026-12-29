@@ -5,7 +5,6 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
-from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, PLATFORMS
 
@@ -21,11 +20,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # indstillinger (fx rumføler) læses kun ved opstart: genindlæs, når de ændres
     entry.async_on_unload(entry.add_update_listener(_options_updated))
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
-    started = dt_util.utcnow()          # før de nye entiteter skriver tilstand
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    coord.import_legacy()
-    if coord.fresh_for_history:         # første start: fortsæt tællere fra det gamle setups historik
-        await coord.async_import_history(started)
     await coord.async_config_entry_first_refresh()
 
     def _all() -> list[VaillantCoordinator]:
@@ -56,12 +51,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def poll_all(call: ServiceCall) -> None:
         from .poll_lists import POLL_ALL
         for c in _all():
-            hass.async_create_task(c.async_poll(POLL_ALL))
+            c.spawn(c.async_poll(POLL_ALL))
 
     def background(method: str):  # lange operationer køres i baggrunden
         async def handler(call: ServiceCall) -> None:
             for c in _all():
-                hass.async_create_task(getattr(c, method)())
+                c.spawn(getattr(c, method)())
         return handler
 
     if not hass.services.has_service(DOMAIN, "pause"):

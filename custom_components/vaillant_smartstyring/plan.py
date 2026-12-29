@@ -7,13 +7,17 @@ planlæggeren en varmeproduktion ``Q`` (kWh varme i timen) ved dynamisk programm
     pris pr. time = (elpris + kWh-straf) · Q / COP  +  komfortstraf · x²
 
 ``x`` holdes inden for [lo, hi] (komfortbåndet). Planlæggeren er ligeglad med hvor varmen kommer
-fra; COP og behov leveres af de lærte modeller (se ``learning.py``). Resultatet er den planlagte
-rumtemperatur-afvigelse time for time, som styringen skriver som måltemperatur til VRC700.
+fra; COP og behov leveres af de lærte modeller (se ``learning.py``).
+
+Med en ``Actuator`` vælger planen ikke varmen frit, men den *forskydning af VRC700's rummål* der giver den.
+VRC700 styrer fremløbet efter udetemperatur og mål; et ændret mål flytter altså varme, ikke rumtemperatur
+direkte. Uden ``Actuator`` (NIBE, eller ingen rumføler) er resultatet den planlagte rumtemperatur.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from math import exp
 
 try:
     from . import house
@@ -23,6 +27,11 @@ except ImportError:      # køres uden for pakken (tests/værktøj)
 VIOLATION_PENALTY = 50.0   # kr pr. K uden for båndet (blød grænse så planen altid findes)
 LOAD_SLOPE = 0.2           # relativt COP-tab pr. enhed last over knækket (a priori; læres pr. anlæg)
 LOAD_KNEE = 0.45           # last (Q/qmax) hvor COP er højest; derover stiger fremløb og COP falder
+
+
+def shift_factor(q: float, need: float, cop_per_kw: float) -> float:
+    """Faktor på COP når der leveres ``q`` i stedet for ``need``: mere varme kræver højere fremløb."""
+    return exp(-cop_per_kw * (q - need))
 
 
 def load_factor(q: float, qmax: float, slope: float = LOAD_SLOPE, knee: float = LOAD_KNEE) -> float:
@@ -48,6 +57,20 @@ class PlanHour:
 
 
 @dataclass(frozen=True)
+class Actuator:
+    """Hvad en forskydning af VRC700's rummål gør ved varmen (målt på anlægget, se ``house.fit_gain``)."""
+    gain: float                 # kW varme pr. K højere mål
+    max_shift: float            # største forskydning op/ned [K]
+    step: float = 1.0           # hele K giver halvt så mange ændringer som 0,5 K og samme besparelse
+    cop_per_kw: float = 0.075   # relativt COP-tab pr. ekstra kW (højere fremløb)
+
+    def shifts(self) -> list[float]:
+        """0 først og derefter voksende, så den mindste forskydning vinder, når prisen er ens."""
+        n = int(self.max_shift / self.step + 1e-9)
+        return [0.0] + [sign * i * self.step for i in range(1, n + 1) for sign in (-1, 1)]
+
+
+@dataclass(frozen=True)
 class PlanStep:
     start: datetime
     x_start: float
@@ -59,6 +82,7 @@ class PlanStep:
     cop: float
     need: float
     xm_end: float = 0.0   # kun 2-knude-modellen: massens afvigelse ved timens slut
+    shift: float | None = None   # kun med ``Actuator``: forskydning af VRC700's rummål [K]
 
 
 def _interp(v: list[float], pos: float) -> float:
@@ -72,14 +96,26 @@ def _interp(v: list[float], pos: float) -> float:
     return v[i] * (1 - f) + v[i + 1] * f
 
 
-def _candidates(need: float, x: float, a: float, qmin: float, qmax: float, nq: int) -> list[float]:
-    qs = {0.0}
-    for i in range(nq + 1):
-        qs.add(qmin + (qmax - qmin) * i / nq)
-    hold = need + a * x
+Option = tuple[float, float, "float | None"]     # (varme kWh, el kWh, forskydning af målet K)
+
+
+def _options(h: PlanHour, qmin: float, qmax: float, nq: int, slope: float, knee: float,
+             act: Actuator | None, hold: float) -> list[Option]:
+    """De valg planen har i en time. ``hold`` = varme der holder den nuværende temperatur (kun uden ``act``)."""
+    cop = max(h.cop, 1.0)
+    if act is not None:
+        out: list[Option] = []
+        seen: set[float] = set()
+        for s in act.shifts():
+            q = min(max(h.need + act.gain * s, 0.0), qmax)
+            if q not in seen:             # klemt til 0 eller qmax: større forskydning gør ingen forskel
+                seen.add(q)
+                out.append((q, q / (cop * shift_factor(q, h.need, act.cop_per_kw)), s))
+        return out
+    qs = {0.0} | {qmin + (qmax - qmin) * i / nq for i in range(nq + 1)}
     if hold > 0:
         qs.add(min(max(hold, qmin), qmax))
-    return sorted(qs)
+    return [(q, q / (cop * load_factor(q, qmax, slope, knee)), None) for q in sorted(qs)]
 
 
 def _hour_bounds(N: int, lo: float, hi: float, comfort: float,
@@ -93,7 +129,8 @@ def _hour_bounds(N: int, lo: float, hi: float, comfort: float,
 def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, a: float,
          qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
          step: float = 0.1, nq: int = 10, load_slope: float = LOAD_SLOPE,
-         load_knee: float = LOAD_KNEE, bounds: list[tuple[float, float, float]] | None = None) -> list[PlanStep]:
+         load_knee: float = LOAD_KNEE, bounds: list[tuple[float, float, float]] | None = None,
+         act: Actuator | None = None) -> list[PlanStep]:
     """Optimal plan for de givne timer. ``cap`` kWh/K, ``a`` kW/K, ``qmax``/``qmin`` kWh varme/time.
 
     ``bounds``: valgfri (lo, hi, komfortvægt) pr. time. Grænsen gælder temperaturen ved timens slut,
@@ -108,56 +145,47 @@ def plan(hours: list[PlanHour], x0: float, *, lo: float, hi: float, cap: float, 
     hb = [(min(b[0], -step) if not bounds else b[0], max(b[1], step) if not bounds else b[1], b[2]) for b in hb]
     n = int(round((hi - lo) / step)) + 1
     xs = [lo + i * step for i in range(n)]
-    cost_kwh = [(h.price + kwh_pen) / max(h.cop, 1.0) for h in hours]
-    avg = sum(c for c in cost_kwh) / len(cost_kwh)
-    avg = max(avg, 0.0)
     N = len(hours)
+    avg = max(sum((h.price + kwh_pen) / max(h.cop, 1.0) for h in hours) / N, 0.0)
+    cap = max(cap, 0.5)
     V = [[0.0] * n for _ in range(N + 1)]
     V[N] = [-cap * x * avg for x in xs]          # lagret varme er værd gns. varmepris
-    cap = max(cap, 0.5)
+    # med ``act`` afhænger valgene ikke af x og kan regnes ud én gang pr. time
+    fixed = [_options(h, qmin, qmax, nq, load_slope, load_knee, act, 0.0) for h in hours] if act else None
 
-    def evaluate(k: int, x: float, q: float, vnext: list[float]) -> float:
+    def choose(k: int, x: float) -> tuple[float, Option]:
         h = hours[k]
         lk, hk, ck = hb[k]
-        xn = x + (q - h.need - a * x) / cap
-        pen = 0.0
-        if xn > hk:
-            # med timegrænser (fravær): kun den del varmen skyldes tæller; frit afkølende hus over loftet straffes ikke
-            pen = (min(xn - hk, q / cap) if bounds else (xn - hk)) * VIOLATION_PENALTY
-        elif xn < lk:
-            pen = (lk - xn) * VIOLATION_PENALTY
-        xn = min(max(xn, lo), hi)
-        return cost_kwh[k] * q / load_factor(q, qmax, load_slope, load_knee) + ck * x * x + pen + _interp(vnext, (xn - lo) / step)
+        opts = fixed[k] if fixed else _options(h, qmin, qmax, nq, load_slope, load_knee, None, h.need + a * x)
+        base = ck * x * x
+        best, bo = float("inf"), opts[0]
+        for o in opts:
+            q = o[0]
+            xn = x + (q - h.need - a * x) / cap
+            pen = 0.0
+            if xn > hk:
+                # med timegrænser (fravær): kun den del varmen skyldes tæller; frit afkølende hus over loftet straffes ikke
+                pen = (min(xn - hk, q / cap) if bounds else (xn - hk)) * VIOLATION_PENALTY
+            elif xn < lk:
+                pen = (lk - xn) * VIOLATION_PENALTY
+            xn = min(max(xn, lo), hi)
+            c = (h.price + kwh_pen) * o[1] + base + pen + _interp(V[k + 1], (xn - lo) / step)
+            if c < best:
+                best, bo = c, o
+        return best, bo
 
     for k in range(N - 1, -1, -1):
-        h = hours[k]
-        vn, vk = V[k + 1], V[k]
-        for i, x in enumerate(xs):
-            best = float("inf")
-            for q in _candidates(h.need, x, a, qmin, qmax, nq):
-                c = evaluate(k, x, q, vn)
-                if c < best:
-                    best = c
-            vk[i] = best
+        V[k] = [choose(k, x)[0] for x in xs]
 
     out: list[PlanStep] = []
     x = min(max(x0, lo), hi)
     for k, h in enumerate(hours):
-        best, bq = float("inf"), 0.0
-        for q in _candidates(h.need, x, a, qmin, qmax, nq):
-            c = evaluate(k, x, q, V[k + 1])
-            if c < best:
-                best, bq = c, q
-        xn = min(max(x + (bq - h.need - a * x) / cap, lo), hi)
-        el = bq / (max(h.cop, 1.0) * load_factor(bq, qmax, load_slope, load_knee))
-        out.append(PlanStep(h.start, round(x, 3), round(xn, 3), round(bq, 3), round(el, 3),
-                            round(el * h.price, 3), h.price, h.cop, h.need))
+        q, el, shift = choose(k, x)[1]
+        xn = min(max(x + (q - h.need - a * x) / cap, lo), hi)
+        out.append(PlanStep(h.start, round(x, 3), round(xn, 3), round(q, 3), round(el, 3),
+                            round(el * h.price, 3), h.price, h.cop, h.need, shift=shift))
         x = xn
     return out
-
-
-def total_cost(steps: list[PlanStep]) -> float:
-    return sum(s.cost for s in steps)
 
 
 def _bilinear(v: list[float], nm: int, na: int, fa: float, fm: float) -> float:
@@ -173,7 +201,8 @@ def _bilinear(v: list[float], nm: int, na: int, fa: float, fm: float) -> float:
 
 def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: float, a: float, ca: float, cm: float,
             h: float, qmax: float, qmin: float = 1.0, comfort: float = 0.4, kwh_pen: float = 0.0,
-            step: float = 0.25, nq: int = 8, load_slope: float = LOAD_SLOPE, load_knee: float = LOAD_KNEE) -> list[PlanStep]:
+            step: float = 0.25, nq: int = 8, load_slope: float = LOAD_SLOPE, load_knee: float = LOAD_KNEE,
+            act: Actuator | None = None) -> list[PlanStep]:
     """Som ``plan`` men med to tilstande (luft ``xa`` og masse ``xm``, se ``house.py``). Dynamisk programmering på 2D-gitter."""
     if not hours:
         return []
@@ -184,67 +213,40 @@ def plan_rc(hours: list[PlanHour], x0: float, xm0: float, *, lo: float, hi: floa
     xa_g = [lo + i * step for i in range(na)]
     xm_g = [mlo + j * step for j in range(nm)]
     (p00, p01, p10, p11), (g0, g1) = house.matrices(ca, cm, h, a)
-    cost_kwh = [(hh.price + kwh_pen) / max(hh.cop, 1.0) for hh in hours]
-    avg = max(sum(cost_kwh) / len(cost_kwh), 0.0)
     N = len(hours)
+    avg = max(sum((hh.price + kwh_pen) / max(hh.cop, 1.0) for hh in hours) / N, 0.0)
+    opts = [_options(hh, qmin, qmax, nq, load_slope, load_knee, act, hh.need) for hh in hours]
+    cost = [[(o, (hh.price + kwh_pen) * o[1]) for o in opts[k]] for k, hh in enumerate(hours)]
     V = [[0.0] * (na * nm) for _ in range(N + 1)]
     V[N] = [-(ca * xa + cm * xm) * avg for xa in xa_g for xm in xm_g]
-    cands = []
-    for k in range(N):
-        qs = {0.0, min(max(hours[k].need, 0.0), qmax)}
-        qs.update(qmin + (qmax - qmin) * i / nq for i in range(nq + 1))
-        cands.append(sorted(qs))
-    qcost = [{q: cost_kwh[k] * q / load_factor(q, qmax, load_slope, load_knee) for q in cands[k]} for k in range(N)]
 
-    def nxt(k: int, xa: float, xm: float, q: float):
-        u = q - hours[k].need
-        na_, nm_ = p00 * xa + p01 * xm + g0 * u, p10 * xa + p11 * xm + g1 * u
-        pen = 0.0
-        if na_ > hi:
-            pen, na_ = (na_ - hi) * VIOLATION_PENALTY, hi
-        elif na_ < lo:
-            pen, na_ = (lo - na_) * VIOLATION_PENALTY, lo
-        if nm_ > mhi:
-            pen, nm_ = pen + (nm_ - mhi) * 5.0, mhi
-        elif nm_ < mlo:
-            pen, nm_ = pen + (mlo - nm_) * 5.0, mlo
-        return na_, nm_, pen
+    def choose(k: int, xa: float, xm: float) -> tuple[float, Option, float, float]:
+        need, vn = hours[k].need, V[k + 1]
+        fa, fm = p00 * xa + p01 * xm - g0 * need, p10 * xa + p11 * xm - g1 * need
+        best, bo, ba, bm = float("inf"), opts[k][0], 0.0, 0.0
+        for o, c in cost[k]:
+            a1, m1 = fa + g0 * o[0], fm + g1 * o[0]
+            if a1 > hi:
+                c, a1 = c + (a1 - hi) * VIOLATION_PENALTY, hi
+            elif a1 < lo:
+                c, a1 = c + (lo - a1) * VIOLATION_PENALTY, lo
+            if m1 > mhi:
+                c, m1 = c + (m1 - mhi) * 5.0, mhi
+            elif m1 < mlo:
+                c, m1 = c + (mlo - m1) * 5.0, mlo
+            c += _bilinear(vn, nm, na, (a1 - lo) / step, (m1 - mlo) / step)
+            if c < best:
+                best, bo, ba, bm = c, o, a1, m1
+        return best + comfort * xa * xa, bo, ba, bm
 
     for k in range(N - 1, -1, -1):
-        vn, vk = V[k + 1], V[k]
-        need_k = hours[k].need
-        for i, xa in enumerate(xa_g):
-            base = comfort * xa * xa
-            for j, xm in enumerate(xm_g):
-                fa0, fm0 = p00 * xa + p01 * xm - g0 * need_k, p10 * xa + p11 * xm - g1 * need_k
-                best = float("inf")
-                for q in cands[k]:
-                    na_, nm_, pen = fa0 + g0 * q, fm0 + g1 * q, 0.0
-                    if na_ > hi:
-                        pen, na_ = (na_ - hi) * VIOLATION_PENALTY, hi
-                    elif na_ < lo:
-                        pen, na_ = (lo - na_) * VIOLATION_PENALTY, lo
-                    if nm_ > mhi:
-                        pen, nm_ = pen + (nm_ - mhi) * 5.0, mhi
-                    elif nm_ < mlo:
-                        pen, nm_ = pen + (mlo - nm_) * 5.0, mlo
-                    c = qcost[k][q] + pen + _bilinear(vn, nm, na, (na_ - lo) / step, (nm_ - mlo) / step)
-                    if c < best:
-                        best = c
-                vk[i * nm + j] = base + best
+        V[k] = [choose(k, xa, xm)[0] for xa in xa_g for xm in xm_g]
 
     out: list[PlanStep] = []
     xa, xm = min(max(x0, lo), hi), min(max(xm0, mlo), mhi)
     for k, hh in enumerate(hours):
-        best, bq = float("inf"), 0.0
-        for q in cands[k]:
-            na_, nm_, pen = nxt(k, xa, xm, q)
-            c = qcost[k][q] + pen + _bilinear(V[k + 1], nm, na, (na_ - lo) / step, (nm_ - mlo) / step)
-            if c < best:
-                best, bq = c, q
-        na_, nm_, _ = nxt(k, xa, xm, bq)
-        el = bq / (max(hh.cop, 1.0) * load_factor(bq, qmax, load_slope, load_knee))
-        out.append(PlanStep(hh.start, round(xa, 3), round(na_, 3), round(bq, 3), round(el, 3),
-                            round(el * hh.price, 3), hh.price, hh.cop, hh.need, round(nm_, 3)))
-        xa, xm = na_, nm_
+        _c, (q, el, shift), a1, m1 = choose(k, xa, xm)
+        out.append(PlanStep(hh.start, round(xa, 3), round(a1, 3), round(q, 3), round(el, 3),
+                            round(el * hh.price, 3), hh.price, hh.cop, hh.need, round(m1, 3), shift))
+        xa, xm = a1, m1
     return out

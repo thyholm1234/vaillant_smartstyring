@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+from math import isfinite
+
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, NIBE_ONLY_NUMBERS, NUMBERS
+from .const import DOMAIN, EBUSD_ONLY_NUMBERS, NIBE_ONLY_NUMBERS, NUMBERS
 from .entity import VaillantEntity
 from .logic import CORR_LIMITS, CORR_STEP
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     c = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(VNumber(c, *n) for n in NUMBERS if c.nibe or n[0] not in NIBE_ONLY_NUMBERS)
+    skip = EBUSD_ONLY_NUMBERS if c.nibe else NIBE_ONLY_NUMBERS
+    async_add_entities(VNumber(c, *n) for n in NUMBERS if n[0] not in skip)
     if not c.nibe:
         async_add_entities([VRoomCorrection(c)])
 
@@ -53,10 +56,12 @@ class VNumber(VaillantEntity, NumberEntity, RestoreEntity):
         await super().async_added_to_hass()
         if (last := await self.async_get_last_state()) is not None:
             try:
-                self.coordinator.p[self._k] = float(last.state)
-                self.coordinator._seed.pop(self._k, None)   # brugerens egen basis bevares
+                val = float(last.state)
             except ValueError:
-                pass
+                return
+            if isfinite(val):
+                self.coordinator.p[self._k] = val
+                self.coordinator._seed.pop(self._k, None)   # brugerens egen basis bevares
 
     @property
     def native_value(self) -> float:

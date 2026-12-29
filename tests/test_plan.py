@@ -55,6 +55,39 @@ class PlanTests(unittest.TestCase):
         self.assertLessEqual(s[0].x_start, KW["hi"])
 
 
+class ActuatorTests(unittest.TestCase):
+    """Planen vælger forskydning af VRC700's rummål i stedet for varme."""
+    ACT = P.Actuator(gain=0.55, max_shift=2.0)
+    PR = [1.0] * 6 + [4.0] * 4 + [1.0] * 14
+
+    def test_only_reachable_heat_is_planned(self):
+        for s in P.plan(hours(self.PR), 0.0, act=self.ACT, **KW):
+            self.assertIn(s.shift, (-2.0, -1.0, 0.0, 1.0, 2.0))
+            self.assertAlmostEqual(s.q, 3.0 + 0.55 * s.shift, places=2)
+
+    def test_lowers_in_the_expensive_hours_and_raises_before(self):
+        for s in (P.plan(hours(self.PR), 0.0, act=self.ACT, **KW),
+                  P.plan_rc(hours(self.PR), 0.0, 0.0, lo=-2.0, hi=3.0, a=0.3, ca=1.5, cm=8.0, h=1.0, qmax=9.0, act=self.ACT)):
+            self.assertTrue(all(x.shift < 0 for x in s[6:10]))
+            self.assertGreater(max(x.shift for x in s[:6]), 0)
+
+    def test_flat_price_almost_leaves_the_target_alone(self):
+        s = P.plan(hours([1.0] * 24), 0.0, act=self.ACT, **KW)
+        self.assertLessEqual(sum(x.shift != 0 for x in s[:12]), 2)
+        self.assertLess(max(abs(x.x_end) for x in s[:12]), 0.2)
+
+    def test_no_heat_need_gives_no_pointless_lowering(self):
+        s = P.plan(hours([1.0, 3.0] * 6, need=0.0), 0.5, act=self.ACT, **KW)
+        self.assertTrue(all(x.shift >= 0 for x in s))        # der er ingen varme at spare: -1 og -2 ændrer intet
+
+    def test_backtest_ideal_is_what_the_target_can_reach(self):
+        rows = [{"q": 3.0, "need": 3.0, "cop": 3.5, "price": p, "start": NOW + timedelta(hours=i)}
+                for i, p in enumerate(self.PR)]
+        free, real = B.day_backtest(rows, **KW), B.day_backtest(rows, act=self.ACT, **KW)
+        self.assertLess(free["ideal_kr"], real["ideal_kr"])
+        self.assertLess(real["ideal_kr"], real["base_kr"])
+
+
 class AwayPlanTests(unittest.TestCase):
     """Fravær: rummet må falde til fraværstemperaturen og skal være oppe igen ved hjemkomst."""
     L = None

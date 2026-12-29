@@ -31,6 +31,6 @@ class VButton(VaillantEntity, ButtonEntity):
         c = self.coordinator
         if self._method is None:
             from .poll_lists import POLL_ALL
-            self.hass.async_create_task(c.async_poll(POLL_ALL))
+            c.spawn(c.async_poll(POLL_ALL))
         else:
-            self.hass.async_create_task(getattr(c, self._method)())
+            c.spawn(getattr(c, self._method)())

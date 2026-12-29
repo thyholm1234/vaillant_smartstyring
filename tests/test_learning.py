@@ -1,4 +1,4 @@
-import importlib.util, math, random, sys, unittest
+import importlib.util, random, sys, unittest
 from datetime import datetime, timedelta, timezone
 
 def _load(name):
@@ -126,6 +126,14 @@ class HourTests(unittest.TestCase):
         self.assertAlmostEqual(done["q"], 2.0)
         self.assertNotIn("x", done)
         self.assertAlmostEqual(done["coverage"], 1.0)
+
+    def test_value_missing_most_of_the_hour_is_left_out(self):
+        h = LR.HourAccumulator()
+        for m in range(60):
+            h.add("1", 60, {"to": 5.0, "q": 9.0 if m < 10 else None})
+        done = h.add("2", 60, {})
+        self.assertEqual(done["to"], 5.0)
+        self.assertNotIn("q", done)
 
     def test_short_hour_discarded(self):
         h = LR.HourAccumulator()

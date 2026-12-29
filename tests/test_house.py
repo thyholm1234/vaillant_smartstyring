@@ -64,6 +64,43 @@ class HouseTests(unittest.TestCase):
         self.assertIsNone(H.fit(rows_from(1.5, 1.0, 8.0, 0.3, n=20), a=0.3, cap=8.0))
 
 
+def shift_rows(cap, gain, n=24 * 21, a=0.3, noise=0.05, seed=4):
+    """Hus med én kapacitet, hvor rummålet flyttes i trin og varmen følger med ``gain`` kW pr. K."""
+    rnd = random.Random(seed)
+    x, sp, rows = 0.0, 20.0, []
+    for i in range(n):
+        if i % 5 == 0:
+            sp = 20.0 + rnd.choice((-2, -1, 0, 0, 1, 2))
+        to = 4 + 4 * math.sin(i / 60)
+        need = a * (20.5 - to)
+        q = max(need + gain * (sp - 20.0) + rnd.gauss(0, 0.4), 0)
+        rows.append({"i": i, "q": q, "need": need, "x": round(x + rnd.gauss(0, noise), 2), "sp": sp, "to": to})
+        x += (q - need - a * x) / cap
+    return rows
+
+
+class FitTests(unittest.TestCase):
+    def test_capacity_is_not_biased_low_by_sensor_noise(self):
+        for cap in (5.0, 10.0):
+            est, n = H.fit_capacity(shift_rows(cap, 0.55), 0.3, 6.0)
+            self.assertGreater(n, 40)
+            self.assertAlmostEqual(est, cap, delta=0.25 * cap)
+
+    def test_capacity_falls_back_to_the_setting(self):
+        self.assertEqual(H.fit_capacity(shift_rows(8.0, 0.55, n=30), 0.3, 6.0)[0], 6.0)
+        flat = [{**r, "x": 0.0} for r in shift_rows(8.0, 0.55)]          # rumføler der står stille
+        self.assertEqual(H.fit_capacity(flat, 0.3, 6.0)[0], 6.0)
+
+    def test_gain_is_learned_only_when_the_target_has_moved(self):
+        for g in (0.4, 0.8):
+            est, _n = H.fit_gain(shift_rows(8.0, g))
+            self.assertAlmostEqual(est, g, delta=0.12)
+        still = [{**r, "sp": 20.0} for r in shift_rows(8.0, 0.8)]
+        self.assertEqual(H.fit_gain(still)[0], H.GAIN_PRIOR)
+        old = [{k: v for k, v in r.items() if k not in ("sp", "to")} for r in shift_rows(8.0, 0.8)]
+        self.assertEqual(H.fit_gain(old), (H.GAIN_PRIOR, 0))             # historik fra før 'sp' blev gemt
+
+
 def hrs(prices, need=3.0, cop=3.5):
     return [P.PlanHour(NOW + timedelta(hours=i), p, cop, need) for i, p in enumerate(prices)]
 
@@ -102,7 +139,6 @@ class TankTests(unittest.TestCase):
     def _run(self, k=0.012, rate=9.0, kwh_k=0.5, hours=48):
         t = LR.TankLearner()
         ts, T = 0.0, 50.0
-        heating_until = 0.0
         for m in range(hours * 60):
             ts += 60
             heating = (m % 600) < 40 and T < 54

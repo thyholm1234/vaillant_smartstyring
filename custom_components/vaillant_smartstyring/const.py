@@ -44,7 +44,7 @@ DEFAULTS = {
 }
 NIBE_DEFAULTS = {CONF_NIBE_DEVICE: "udenfor_vvm_310_3x400v", CONF_NIBE_ENERGY: "vvm_310_3x400v"}
 
-# key, navn, min, max, step, enhed, standard  (nøgle = tidligere input_number.vp_<key>)
+# key, navn, min, max, step, enhed, standard
 NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("rum_dag_basis", "VP rum dag basis", 12, 26, 0.5, "°C", 21),
     ("rum_nat_basis", "VP rum nat basis", 10, 24, 0.5, "°C", 18),
@@ -64,6 +64,8 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("plan_kapacitet", "VP plan husets varmekapacitet", 2, 40, 0.5, "kWh/K", 8),
     ("plan_max_varme", "VP plan max varmeeffekt", 3, 20, 0.5, "kW", 9),
     ("plan_min_varme", "VP plan min varmeeffekt", 0.5, 5, 0.1, "kW", 1.5),
+    # hvor langt planen må flytte VRC700's rummål fra basis for at flytte varme (0 = målet er den planlagte temperatur)
+    ("plan_max_forskydning", "VP plan max forskydning", 0, 3, 1, "K", 2),
     ("min_varighed", "VP min varighed", 15, 180, 15, "min", 30),
     ("min_rumtemp", "VP min rumtemp", 14, 24, 0.5, "°C", 19),
     ("max_rumtemp", "VP max rumtemp", 19, 28, 0.5, "°C", 24),
@@ -126,7 +128,7 @@ NUMBERS: list[tuple[str, str, float, float, float, str | None, float]] = [
     ("parameter_vaerdi", "VP parameter værdi", -50, 100, 0.05, None, 0),
 ]
 
-# key, navn, standard  (nøgle = tidligere input_boolean.vp_<key>)
+# key, navn, standard
 SWITCHES: list[tuple[str, str, bool]] = [
     ("smart_prisstyring", "VP smart prisstyring", True),
     ("mpc_planlaegning", "VP optimeret rumplan (MPC)", True),
@@ -145,7 +147,7 @@ SWITCHES: list[tuple[str, str, bool]] = [
     ("tp_aktiv_3", "VP tp aktiv 3", False),
 ]
 
-# key, navn, standard (time, tidligere input_datetime.vp_<key>)
+# key, navn, standard (time)
 TIMES: list[tuple[str, str, str]] = [
     ("vand_frist_1", "VP vand frist 1", "07:00:00"),
     ("vand_frist_2", "VP vand frist 2", "17:00:00"),
@@ -217,6 +219,7 @@ STR_RAW = {"status", "pumpstate"}
 # Indstillinger der kun giver mening for ét anlæg (entiteterne oprettes kun dér)
 NIBE_ONLY_NUMBERS = {"k_pr_trin", "basis_forskydning", "vand_hysterese", "veto_timer"}
 NIBE_ONLY_SWITCHES = {"natsaenkning"}
+EBUSD_ONLY_NUMBERS = {"plan_max_forskydning"}
 EBUSD_ONLY_SWITCHES = {"brug_vrc_rumfoeler", "rum_selvjustering", "tp_aktiv_1", "tp_aktiv_2", "tp_aktiv_3"}
 EBUSD_ONLY_SELECTS = {"parameter", "tp_program", "tp_dag", "tp_gem_til"}
 

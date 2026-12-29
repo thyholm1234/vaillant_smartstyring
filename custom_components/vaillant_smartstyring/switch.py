@@ -21,7 +21,8 @@ class VSwitch(VaillantEntity, SwitchEntity, RestoreEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        if (last := await self.async_get_last_state()) is not None:
+        # 'unavailable' (fx efter et afbrudt stop) må ikke slå styringen fra
+        if (last := await self.async_get_last_state()) is not None and last.state in ("on", "off"):
             self.coordinator.sw[self._k] = last.state == "on"
 
     @property

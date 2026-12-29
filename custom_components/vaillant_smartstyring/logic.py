@@ -1,8 +1,5 @@
-"""Ren logik for Vaillant smartstyring (ingen Home Assistant-afhængigheder).
-
-Portet 1:1 fra de tidligere template-hjælpere (VP prisniveau, VP beskyttelse,
-VP tilstand ønsket, VP styringstilstand, VP mål *, VP vand plan m.fl.).
-"""
+"""Ren logik for Vaillant smartstyring (ingen Home Assistant-afhængigheder): prisniveau, beskyttelse,
+styringstilstand, måltemperaturer, varmtvandsplan, legionella og fravær."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -262,6 +259,19 @@ def room_target(state: str, base: float, room: float | None, p: dict) -> float:
     return _half(t)
 
 
+def shifted_target(base: float, shift: float, room: float | None, p: dict) -> float:
+    """Rummål til VRC700 = basis + planens forskydning.
+
+    Målet er et håndtag på fremløbet, ikke den ønskede temperatur, og må derfor ligge uden for
+    min/max rumtemp. Grænserne gælder den *målte* temperatur: under min sænkes der ikke, over max hæves der ikke.
+    """
+    if room is not None and room <= p["min_rumtemp"]:
+        shift = max(shift, 0.0)
+    if room is not None and room >= p["max_rumtemp"]:
+        shift = min(shift, 0.0)
+    return _half(base + shift)
+
+
 CORR_BAND = 0.3                 # K: inden for dette røres korrektionen ikke
 CORR_STEP = 0.5                 # K pr. trin (VRC700's opløsning)
 CORR_WAIT = timedelta(hours=2)  # huset reagerer langsomt: højst ét trin pr. periode
@@ -279,6 +289,24 @@ def room_correction(corr: float, room: float, target: float, base: float) -> flo
     elif room < min(target, base) - CORR_BAND:
         corr += CORR_STEP
     return min(max(corr, CORR_LIMITS[0]), CORR_LIMITS[1])
+
+
+BIAS_HOURS = 24.0               # midlingstid for planens fejl
+BIAS_TRIGGER = 0.6              # K rummål: lidt over ét trin, så korrektionen ikke pendler
+
+
+def correct_by_plan(corr: float, bias: float, k_per_error: float) -> tuple[float, float]:
+    """(ny korrektion, resterende fejl) når planen flytter målet.
+
+    ``bias`` er middel af (målt − planlagt temperatur) pr. time, ``k_per_error`` = kapacitet / kW pr. K:
+    det rummål, der ville fjerne fejlen. Bliver huset ved med at blive varmere end planlagt, giver anlægget
+    for meget varme ved det mål; korrektionen sænkes. Forvarmning og sænkning efter planen tæller ikke som fejl.
+    """
+    k = bias * k_per_error
+    if abs(k) < BIAS_TRIGGER:
+        return corr, bias
+    new = min(max(corr - (CORR_STEP if k > 0 else -CORR_STEP), CORR_LIMITS[0]), CORR_LIMITS[1])
+    return new, bias + (new - corr) / k_per_error
 
 
 def ramp_factor(days_active: float, confidence: float, ramp_days: float) -> float:
@@ -566,13 +594,6 @@ def reheat_hours(delta_k: float, cap: float, a: float, qmax: float, t_in: float,
     hold = max(a * (t_in - t_out), 0.0)
     spare = max(qmax - hold, 0.5)
     return round(cap * delta_k / spare * 1.25 + 0.5, 1)
-
-
-def legionella_due(last: datetime | None, home_at: datetime, p: dict) -> bool:
-    """Skal beholderen have legionella før hjemkomst? (Vinduet er åbnet ved hjemkomst, eller aldrig kørt.)"""
-    if last is None:
-        return True
-    return (home_at - last) >= timedelta(days=p["legionella_interval"] - p["legionella_vindue"])
 
 
 @dataclass(frozen=True)

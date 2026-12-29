@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Coroutine
 from datetime import datetime, timedelta
+from math import isfinite
 from typing import Any
 
 from homeassistant.components import mqtt
@@ -14,12 +16,10 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
-from homeassistant.util import slugify
 
 from . import derived as drv
 from . import backtest as bt
 from . import advisor, house, learning, logic, metrics, schedule
-from . import legacy
 from . import nibe
 from . import plan as mpc
 from .const import (CONF_BACKEND, CONF_NIBE_DEVICE, CONF_NIBE_ENERGY, CONF_SOLAR_COLLECTOR, CONF_SOLAR_TANK,
@@ -32,6 +32,9 @@ from .poll_lists import POLL_ALL, POLL_FAST, POLL_MID, POLL_SLOW, POLL_TIMERS
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+HISTORY_HOURS = 24 * 90   # timer gemt til husmodel og efterbetragtning (matcher glemsel på ca. 30 dages halveringstid)
+BT_DAYS = 100             # skal dække HISTORY_HOURS, ellers regnes de ældste døgn igen og igen og fortrænger de nyeste
+ROOM_STALE = timedelta(hours=6)   # rumføler uden livstegn så længe bruges ikke
 # NIBE: integratorer der i stedet følger NIBEs timetællere (rå nøgle i _raw)
 NIBE_COUNTERS = {"elforbrug_malt": "el_h", "varme_malt": "heat_h", "rumvarme_malt": "heat_hc_h"}
 # input_boolean-hjælpere der spejles begge veje til integrationens kontakter (hvis de findes),
@@ -47,9 +50,16 @@ def _num(hass: HomeAssistant, entity_id: str, default: float | None = None) -> f
     if st is None:
         return default
     try:
-        return float(st.state)
+        v = float(st.state)
     except (TypeError, ValueError):
         return default
+    return v if isfinite(v) else default
+
+
+def _hours_from(start: datetime, n: int) -> list[datetime]:
+    """``n`` hele timer fra ``start``. Regnes i UTC, så skift til og fra sommertid ikke forskyder planen."""
+    t0 = dt_util.as_utc(start)
+    return [(t0 + timedelta(hours=k)).astimezone(start.tzinfo) for k in range(n)]
 
 
 class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -113,6 +123,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.room_corr = 0.0                      # K lagt til rummålet, så den målte temperatur rammer det ønskede
         self.room_corr_at: datetime | None = None
         self._rc_idx = 0
+        # varmekapacitet og varme pr. K rummål, tilpasset dagligt af historikken (house.fit_capacity/fit_gain)
+        self.fit: dict[str, float] = {}
+        self._shift_on = False                    # planen flytter lige nu rummålet (og ikke kun den ønskede temperatur)
+        self._pred: dict | None = None            # planens forventning til timens slut …
+        self._pred_prev: dict | None = None       # … og til den netop afsluttede time
+        self.plan_bias = 0.0                      # middel af målt − planlagt temperatur pr. time [K]
+        self._hour_done = False                   # en time er afsluttet: efterbetragtning og tilpasning venter
+        self._was_hwc = False
         self._off_now: float = 0.0
         self.history: list[dict] = []     # afsluttede timer (til backtest)
         self.bt_days: list[dict] = []
@@ -155,7 +173,6 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.curve_at: datetime | None = None
         self.leg_last: datetime | None = None
         self.leg_attempt: datetime | None = None
-        self._leg_running = False
         self._pump_off_at: datetime | None = None
         self._hwc_end_at: datetime | None = None
         self._lost_at: datetime | None = None
@@ -165,8 +182,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._update_lock = asyncio.Lock()
         self._saved_at = dt_util.utcnow()
         self._unsubs: list = []
+        self._tasks: set[asyncio.Task] = set()       # opladning, legionella m.m.: afbrydes ved genindlæsning
+        self.hwc_day_prev: str | None = None         # varmt vands driftsform før "varmt vand nu"
         self._store: Store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
-        self._unsub = None
 
     # ---- entitets-id'er -------------------------------------------------
     def e(self, name: str, hmu: bool = False) -> str:
@@ -226,8 +244,6 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.sol_max.load(nb.get("sol_max") or [])
         if sv.get("seeded"):
             self._seed.clear()
-        self._fresh = not sv            # intet gemt endnu: første start (gammelt setup kan importeres)
-        self.fresh_for_history = False
         if sv.get("ctrl_since"):
             self.ctrl_since = dt_util.parse_datetime(sv["ctrl_since"])
         self.pump_card = {int(k): float(v) for k, v in (sv.get("pump_card") or {}).items()}
@@ -239,6 +255,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tank.load(sv.get("tank") or {})
         self.rc = sv.get("rc") or None
         self._rc_idx = int(sv.get("rc_idx") or 0)
+        self.fit = dict(sv.get("fit") or {})
+        self.plan_bias = float(sv.get("plan_bias") or 0.0)
+        self.hwc_day_prev = sv.get("hwc_day_prev")
         self.history = list(sv.get("history") or [])
         if not sv.get("x_mod_setpunkt"):
             # ældre versioner målte rumafvigelsen mod rumtemperaturen selv (altid 0): kassér den og husmodellen
@@ -274,8 +293,20 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for u in self._unsubs:
             u()
         self._unsubs.clear()
+        # ellers kører de videre på den gamle koordinator og overskriver det, den nye gemmer
+        tasks = [t for t in self._tasks if t is not asyncio.current_task()]
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self._save()
         await super().async_shutdown()
+
+    @callback
+    def spawn(self, coro: Coroutine) -> None:
+        """Kør noget langvarigt i baggrunden, og afbryd det, når integrationen lukkes eller genindlæses."""
+        task = self.hass.async_create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     @callback
     def _changed(self, _event: Event) -> None:
@@ -322,7 +353,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "seeded": not self._seed, "ctrl_since": iso(self.ctrl_since),
             "cop_learner": self.cop_learner.dump(), "demand": self.demand.dump(), "price_profile": self.price_profile.dump(),
             "tank": self.tank.dump(), "rc": self.rc, "rc_idx": self._rc_idx,
-            "history": self.history[-24 * 40:], "bt_days": self.bt_days[-60:], "x_mod_setpunkt": True,
+            "fit": self.fit, "plan_bias": self.plan_bias, "hwc_day_prev": self.hwc_day_prev,
+            "history": self.history[-HISTORY_HOURS:], "bt_days": self.bt_days[-BT_DAYS:], "x_mod_setpunkt": True,
             "room_corr": self.room_corr, "room_corr_at": iso(self.room_corr_at),
             "integrators": {k: o.dump() for k, o in self.integrators.items()},
             "periods": {k: o.dump() for k, o in self.periods.items()},
@@ -391,6 +423,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _room_measured(self) -> float | None:
         if self.room_sensor:
+            st = self.hass.states.get(self.room_sensor)
+            if st is None or dt_util.utcnow() - st.last_reported > ROOM_STALE:
+                return None                 # hellere uden føler end styring efter en død måling
             return _num(self.hass, self.room_sensor)
         if self.nibe:
             return None
@@ -411,31 +446,34 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # COP: faktisk varme/el mod model ved faktisk udetemp. og fremløb
         t_air = x.get("airinlet") if x.get("airinlet") is not None else outside
         tf = x.get("flowtemp")
-        if b["kompressor"] and t_air is not None and tf is not None:
+        if b["kompressor"] and b["maalt"] and (x.get("yield") or 0) > 0.05 and t_air is not None and tf is not None:
             qmax = max(self.p["plan_max_varme"], 1.0)
             load = b["varmeeffekt"] / qmax if b["varmeeffekt"] is not None else None
             self.cop_learner.observe(dt_s, x.get("power"), b["varmeeffekt"], t_air, tf, logic.cop_at(t_air, tf), load)
         # Varmtvandsbeholder: afkøling i hvile, hastighed og el pr. K under opvarmning
-        hwc_heat = bool(b["kompressor"]) and not (x.get("status") or "").startswith("heat_")
+        status = x.get("status") or ""
+        if not status.startswith("deicing"):          # afrimning hører til det, pumpen var i gang med
+            self._was_hwc = status.startswith("hwc")
+        hwc_heat = bool(b["kompressor"]) and self._was_hwc
         self.tank.observe(ts, x.get("storage"), hwc_heat, x.get("power"))
         # Varmebehov: timemiddel af rumvarme, vejr og indetemperatur
         wind, cloud = self._wx_now(now)
         sun = learning.solar_index(
             learning.solar_elevation(self.hass.config.latitude, self.hass.config.longitude, now), cloud)
-        status = x.get("status") or ""
         need = cope = None
         if outside is not None:
             need = self.demand.predict(self._tin_set(now), outside, wind, sun)
             cope = self.cop_learner.cop(outside, self._room_flow_fn()(outside), logic.cop_at)
-        hwc = 1.0 if (b["kompressor"] and not status.startswith("heat_")) else 0.0
         prev_key = self._hour.hour
         done = self._hour.add(str(int(ts // 3600)), dt_s, {
-            "q": b["varmeeffekt_rum"], "to": outside, "need": need, "cope": cope, "w": wind, "s": sun, "hwc": hwc,
+            "q": b["varmeeffekt_rum"] if b["maalt"] else None, "to": outside, "need": need, "cope": cope, "w": wind, "s": sun, "hwc": float(hwc_heat),
+            "sp": None if self.nibe else x.get("z1day" if self._is_day(now) else "z1night"),
             "tin": room if room is not None else self._tin_set(now), "tset": self._tin_set(now), "room": room, **(extra or {})})
         if not done or prev_key is None:
             return
         idx = int(prev_key)
         self._record_hour(idx, done)
+        self._observe_plan_error(idx, done, now, room)
         droom = 0.0
         if done.get("room") is not None:
             if self._prev_room and self._prev_room[0] == idx - 1:
@@ -455,14 +493,45 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.history.append({"i": idx, "q": round(d["q"], 3) if clean else None, "need": round(d["need"], 3),
                              "cop": round(d["cope"], 2), "price": round(d["price"], 4),
                              "off": round(d.get("off", 0.0), 2),
+                             "sp": round(d["sp"], 2) if d.get("sp") is not None else None,
+                             "to": round(d["to"], 1) if d.get("to") is not None else None,
                              "x": round(d["room"] - d["tset"], 2) if d.get("room") is not None else None})
-        self.history = self.history[-24 * 40:]
-        self._run_backtests()
-        if idx - self._rc_idx >= 24 and sum(1 for r in self.history if r.get("x") is not None) >= 80:
+        self.history = self.history[-HISTORY_HOURS:]
+        self._hour_done = True
+
+    def _observe_plan_error(self, idx: int, d: dict, now: datetime, room: float | None) -> None:
+        """Middel af (målt − planlagt) temperatur efter hver time, hvor planen styrede (se ``logic.correct_by_plan``)."""
+        pr, self._pred_prev = self._pred_prev, None
+        if not pr or pr["i"] != idx or room is None or d.get("hwc", 0) > 0.15 or d.get("coverage", 0) < 0.9:
+            return
+        # målet kan være flyttet mindre end planlagt (små skridt, indkøring): ret forventningen for det
+        expect = pr["temp"] + pr["gain"] * (d.get("off", 0.0) - pr["shift"]) / pr["cap"]
+        self.plan_bias += (room - expect - self.plan_bias) / logic.BIAS_HOURS
+
+    async def _evaluate_history(self) -> None:
+        """Efter hver time: efterbetragtning af afsluttede døgn, og én gang i døgnet tilpasning af husmodellen.
+
+        Regnes i en arbejdstråd; med 90 døgns historik tager det op til et par sekunder.
+        """
+        if not self._hour_done:
+            return
+        self._hour_done = False
+        rows, p = list(self.history), self.p
+        idx = rows[-1]["i"]
+        prior = p["plan_kapacitet"]
+        if idx - self._rc_idx >= 24 or self.fit.get("prior") != prior:
+            a = self.demand.theta()[0]
+
+            def _fit() -> tuple[dict, dict | None]:
+                cap, n = house.fit_capacity(rows, a, prior)
+                gain, m = house.fit_gain(rows)
+                return ({"cap": round(cap, 2), "cap_n": n, "gain": round(gain, 3), "gain_n": m, "prior": prior},
+                        house.fit(rows, a, cap))
+
+            self.fit, rc = await self.hass.async_add_executor_job(_fit)
             self._rc_idx = idx
-            fit = house.fit(self.history, self.demand.theta()[0], self._plan_params()["cap"])
-            if fit:
-                self.rc = fit
+            self.rc = rc or self.rc
+        await self._run_backtests(rows)
 
     def _tank_params(self) -> dict:
         """Beholderens lærte værdier i stedet for de indstillede (de indstillede er a priori)."""
@@ -472,23 +541,30 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "vand_opvarmning": round(self.tank.rate(p["vand_opvarmning"], p["vand_afkoling"]), 2),
                 "vand_kwh_pr_k": round(self.tank.kwh_per_k(p["vand_kwh_pr_k"], p["vand_opvarmning"], p["vand_afkoling"]), 3)}
 
+    def _cap(self) -> float:
+        """Husets varmekapacitet: indstillingen, justeret af målingerne, når der er en rumføler."""
+        return self.fit.get("cap", self.p["plan_kapacitet"]) if self.room_sensor else self.p["plan_kapacitet"]
+
+    def _actuator(self) -> mpc.Actuator | None:
+        """Planens håndtag: VRC700's rummål. Kræver ebusd og rumføler; uden føler kan resultatet ikke følges."""
+        if self.nibe or not self.room_sensor or self.p["plan_max_forskydning"] <= 0:
+            return None
+        return mpc.Actuator(self.fit.get("gain", house.GAIN_PRIOR), self.p["plan_max_forskydning"])
+
     def _plan_params(self) -> dict:
         p = self.p
-        cap = p["plan_kapacitet"]
-        if self.room_sensor and self.demand.n > 150:
-            cap = max(self.demand.theta()[3], 2.0)      # lært varmekapacitet (kræver rumføler)
-        return dict(cap=cap, a=self.demand.theta()[0], qmax=p["plan_max_varme"], qmin=p["plan_min_varme"],
+        return dict(cap=self._cap(), a=self.demand.theta()[0], qmax=p["plan_max_varme"], qmin=p["plan_min_varme"],
                     lo=min(p["min_rumtemp"] - p["rum_dag_basis"], -0.5),
                     hi=max(p["max_rumtemp"] - p["rum_dag_basis"], 0.5),
                     comfort=p["komfort_straf"], kwh_pen=p["kwh_straf"],
                     load_slope=round(self.cop_learner.load_slope(), 2))
 
-    def _run_backtests(self) -> None:
+    async def _run_backtests(self, history: list[dict]) -> None:
         """Daglig efterbetragtning af alle afsluttede døgn der endnu ikke er målt."""
         today = dt_util.now().date()
         done = {d["d"] for d in self.bt_days}
         by_day: dict[str, list[dict]] = {}
-        for r in self.history:
+        for r in history:
             day = dt_util.as_local(datetime.fromtimestamp(r["i"] * 3600, dt_util.UTC)).date()
             if day < today and day.isoformat() not in done:
                 by_day.setdefault(day.isoformat(), []).append(r)
@@ -496,11 +572,13 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         pp.pop("qmin", None)
         if self.rc and self.rc.get("two"):
             pp["rc"] = self.rc
-        for day, rows in sorted(by_day.items()):
-            res = bt.day_backtest(sorted(rows, key=lambda r: r["i"]), **pp)
-            if res:
-                self.bt_days.append({"d": day, **res})
-        self.bt_days = self.bt_days[-60:]
+        pp["act"] = self._actuator()
+        if not by_day:
+            return
+        res = await self.hass.async_add_executor_job(
+            lambda: {day: bt.day_backtest(sorted(rows, key=lambda r: r["i"]), **pp) for day, rows in by_day.items()})
+        self.bt_days += [{"d": day, **v} for day, v in res.items() if v]
+        self.bt_days = sorted(self.bt_days, key=lambda d: d["d"])[-BT_DAYS:]
 
     def _backtest_outputs(self) -> dict[str, Any]:
         last = self.bt_days[-7:]
@@ -535,8 +613,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # under fravær regnes alt mod dagbasis (én fast reference, så dag/nat-skift ikke ligner et temperaturspring)
         tin = (lambda _t: p["rum_dag_basis"]) if away is not None else self._tin_set
         hours: list[mpc.PlanHour] = []
-        for k in range(48):
-            t = start + timedelta(hours=k)
+        for k, t in enumerate(_hours_from(start, 48)):
             pr = by_hour.get(t)
             if not pr:
                 if n_known == 0 or k >= 36:
@@ -570,17 +647,18 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         xm0 = x0
         if rc and self._plan_xm0 is not None:
             xm0 = self._plan_xm0 + 0.5 * (x0 - self._plan_x0)
-        key = (now.timestamp() // 900, round(x0, 1), round(xm0, 1), tuple(sorted(pp.items())), len(hours),
+        act = self._actuator() if (room is not None and bounds is None) else None
+        key = (now.timestamp() // 900, round(x0, 1), round(xm0, 1), tuple(sorted(pp.items())), act, len(hours),
                hours[0].price, rc and (rc["ca"], rc["h"], rc["cm"]), away and (away[0].timestamp(), away[1]))
         if key == self._plan_key and self.plan_steps:
             return self.plan_steps
         if rc:
             kw = {k: v for k, v in pp.items() if k != "cap"}
             self.plan_steps = await self.hass.async_add_executor_job(
-                lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], **kw))
+                lambda: mpc.plan_rc(hours, x0, xm0, ca=rc["ca"], cm=rc["cm"], h=rc["h"], act=act, **kw))
         else:
             self.plan_steps = await self.hass.async_add_executor_job(
-                lambda: mpc.plan(hours, x0, bounds=bounds, **pp))
+                lambda: mpc.plan(hours, x0, bounds=bounds, act=act, **pp))
         self._plan_key = key
         return self.plan_steps
 
@@ -589,7 +667,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tl = []
         for s in steps:
             hold = s.need / max(s.cop, 1.0) * s.price
-            tl.append({"t": s.start.isoformat(), "temp": round(base + s.x_end, 2), "q": s.q, "el": s.el,
+            tl.append({"t": s.start.isoformat(), "temp": round(base + s.x_end, 2), "forskydning": s.shift, "q": s.q, "el": s.el,
                        "cost": s.cost, "hold_cost": round(hold, 3), "price": round(s.price, 3),
                        "cop": round(s.cop, 2), "need": round(s.need, 2),
                        "heat_price": round(s.price / max(s.cop, 1.0), 3)})
@@ -599,6 +677,27 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "plan_kr_24t": round(plan_cost, 2) if steps else None,
                 "hold_kr_24t": round(hold_cost, 2) if steps else None,
                 "besparelse_24t": round(hold_cost - plan_cost, 2) if steps else None}
+
+    def _plan_status(self, now: datetime, steps: list[mpc.PlanStep], off: float | None, room: float | None,
+                     ebus_ok: bool, slots: list[logic.Slot]) -> str:
+        """Kort svar på, om planen styrer, og hvad der eventuelt mangler."""
+        if not self.sw["mpc_planlaegning"]:
+            return "slået fra"
+        missing = []
+        if not ebus_ok:
+            missing.append("forbindelse til anlægget")
+        if not any(s.end > now for s in slots):
+            missing.append("elpriser")
+        if self.room_sensor and room is None:
+            missing.append("rumføler")
+        if self.weather_entity and not self.forecast_temps:
+            missing.append("vejrprognose")
+        lack = f" (mangler {', '.join(missing)})" if missing else ""
+        if not steps:
+            return "ingen plan" + lack
+        if off is None:
+            return "planen styrer ikke lige nu" + lack
+        return ("begrænset" + lack) if missing else "ok"
 
     def _plan_offset(self, now: datetime) -> tuple[float, mpc.PlanStep] | None:
         start = now.replace(minute=0, second=0, microsecond=0)
@@ -641,7 +740,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "varmetab_wk": round(th[0] * 1000),
             "vind_koef": round(th[1] * 1000, 2),
             "sol_koef": round(th[2], 2),
-            "kapacitet": round(th[3], 1),
+            "kapacitet": round(self._cap(), 1),
+            "varme_pr_k": self.fit.get("gain", house.GAIN_PRIOR) if not self.nibe else None,
             "behov_nu_kw": round(need_now, 2) if need_now is not None else None,
             "behov_24t_kwh": need24,
             "effektiv_ude": round(eff, 1) if eff is not None else None,
@@ -790,10 +890,6 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "weather", "get_forecasts", {"type": "hourly"},
                 target={"entity_id": self.weather_entity}, blocking=True, return_response=True)
             full = resp[self.weather_entity]["forecast"]
-            fc = full[: int(self.p["vejr_horisont"])]
-            temps = [f["temperature"] for f in fc if f.get("temperature") is not None]
-            if temps:
-                self.forecast_min = min(temps)
             wst = self.hass.states.get(self.weather_entity)
             unit = wst.attributes.get("wind_speed_unit") if wst else None
             series, wx = [], []
@@ -810,6 +906,14 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Vejrprognose kunne ikke hentes: %s", err)
 
+    def _drop_past_forecast(self, now: datetime) -> None:
+        """Fjern overståede timer, så en gammel prognose (vejrtjenesten svarer ikke) løber tør i stedet for at styre."""
+        since = now - timedelta(hours=1)
+        self.forecast_temps = [f for f in self.forecast_temps if f[0] > since]
+        self.forecast_wx = [f for f in self.forecast_wx if f[0] > since]
+        near = self.forecast_temps[: int(self.p["vejr_horisont"])]
+        self.forecast_min = min(t for _t, t in near) if near else None
+
     async def _async_update_data(self) -> dict[str, Any]:
         async with self._update_lock:
             return await self._compute()
@@ -817,6 +921,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _compute(self) -> dict[str, Any]:
         hass, p, now = self.hass, self.p, dt_util.now()
         await self._refresh_forecast()
+        self._drop_past_forecast(now)
         raw_slots = self._slots()
         cur_price = _num(hass, self.price_entity)
         ebus_ok = (st := hass.states.get(self.signal_entity)) is not None and st.state == "on"
@@ -856,6 +961,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if horizon:
             eff_fc = min(self._effective(self._tin_set(t), temp, w or 0.0, c, t) for t, temp, w, c in horizon)
         paused = self.pause_until is not None and self.pause_until > now
+        if self.hwc_day_prev and ebus_ok and not self._charging:      # HA blev genstartet under 'varmt vand nu'
+            await self._hwc_day_end()
         home_at = await self._away_lifecycle(now, ebus_ok)
         wanted = logic.wanted_state(
             level=level, prot=prot, ude=self.sw["ude"], smart=self.sw["smart_prisstyring"], paused=paused,
@@ -874,6 +981,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # MPC: planlagt rumtemperatur erstatter de faste tillæg/fradrag (beskyttelser vinder altid)
         steps: list[mpc.PlanStep] = []
         plan_off = None
+        self._shift_on = False
         if self.sw["mpc_planlaegning"]:
             hour_key = now.replace(minute=0, second=0, microsecond=0)
             if getattr(self, "_plan_hour", None) != hour_key:
@@ -882,6 +990,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._plan_x0 = prev[0].x_end
                     self._plan_xm0 = prev[0].xm_end if self.rc and self.rc.get("two") else None
                 self._plan_hour = hour_key
+                self._pred_prev, self._pred = self._pred, None
             away_arg = (home_at, p["ude_min_rumtemp"]) if (state == "ude" and home_at) else None
             steps = await self._make_plan(now, raw_slots, outside_now, self._room_measured(), away_arg)
             got = self._plan_offset(now) if steps else None
@@ -892,9 +1001,19 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif got and state in logic.LEVELS and prot == "ok":
                 plan_off = got[0]
                 pp = self._plan_params()
-                t_dag = min(max(logic._half(p["rum_dag_basis"] + plan_off), p["min_rumtemp"]), p["max_rumtemp"])
-                t_nat = min(max(logic._half(p["rum_nat_basis"] + plan_off), p["rum_nat_basis"] + pp["lo"]),
-                            p["rum_nat_basis"] + pp["hi"])
+                shift = got[1].shift
+                if shift is not None:          # målet er et håndtag på varmen (se plan.Actuator)
+                    self._shift_on = True
+                    t_dag = logic.shifted_target(p["rum_dag_basis"], shift, room, p)
+                    t_nat = logic.shifted_target(p["rum_nat_basis"], shift, room, p)
+                    if self._pred is None:
+                        act = self._actuator()
+                        self._pred = {"i": int(now.timestamp() // 3600), "temp": self._tin_set(now) + plan_off,
+                                      "shift": shift, "gain": act.gain, "cap": pp["cap"]}
+                else:
+                    t_dag = min(max(logic._half(p["rum_dag_basis"] + plan_off), p["min_rumtemp"]), p["max_rumtemp"])
+                    t_nat = min(max(logic._half(p["rum_nat_basis"] + plan_off), p["rum_nat_basis"] + pp["lo"]),
+                                p["rum_nat_basis"] + pp["hi"])
         away_info = None
         if state == "ude":
             t_dag, t_nat, away_info = self._away_targets(now, home_at, steps, plan_off, t_dag, t_nat, outside_now)
@@ -921,7 +1040,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                    room=room, left_min=left, p=p),
             "target_day": t_dag, "target_night": t_nat, "target_water": t_vand,
             "rum_korrektion": self.room_corr if self._corr_active() else 0.0,
-            "plan": self._plan_outputs(steps, plan_off, now),
+            "plan": {**self._plan_outputs(steps, plan_off, now),
+                     "status": self._plan_status(now, steps, plan_off, room, ebus_ok, raw_slots)},
             "next_dear": nd[0] if nd else None, "next_dear_avg": round(nd[1], 3) if nd else None,
             "forvarm_ratio": ratio or None, "forecast_min": self.forecast_min,
             "water_plan": ";".join(b.encode() for b in plan), "cheapest_block": block_start,
@@ -934,6 +1054,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._learn(x, drv.basic(x, None, None), now, outside_now, self._room_measured(),
                     {"price": cur_raw_price, "off": self._off_now})
+        await self._evaluate_history()
         data["backtest"] = self._backtest_outputs()
         data["learn"] = self._learn_outputs(now, outside_now)
         data["advice"] = self._advice_outputs(raw_slots)
@@ -1021,7 +1142,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.leg_attempt and (now - self.leg_attempt) <= timedelta(hours=20):
             return
         self._charging = True
-        self.hass.async_create_task(self._legionella_run(now))
+        self.spawn(self._legionella_run(now))
 
     async def _legionella_run(self, now: datetime) -> None:
         maal, maxtid = float(self.p["legionella_temp"]), int(self.p["legionella_max_tid"])
@@ -1046,8 +1167,12 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if reached:
                 self.leg_last = dt_util.now()
             else:
-                await self._notify("Legionella ikke gennemført", f"Beholderen nåede kun {self.hass.states.get(self.raw_entity('storage')).state} °C af "
+                await self._notify("Legionella ikke gennemført", f"Beholderen nåede kun {_num(self.hass, self.raw_entity('storage'))} °C af "
                                f"{maal:g} °C på {maxtid} min. Der prøves igen tidligst om 20 timer.", "vp_legionella")
+        except asyncio.CancelledError:      # genindlæsning: må prøves igen med det samme, ikke først om 20 timer
+            if self.leg_last is None or self.leg_last < now:
+                self.leg_attempt = None
+            raise
         finally:
             self.lock_until = dt_util.now()
             self._charging = False
@@ -1215,7 +1340,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (not done and blk and blk.status in ("plan", "nu") and ebus_ok and not self._charging
                 and blk.start <= now.timestamp() < blk.start + 900):
             self._charging = True
-            self.hass.async_create_task(self._away_water_run(float(blk.target), leg, hts))
+            self.spawn(self._away_water_run(float(blk.target), leg, hts))
         if self._charging and not done:
             out["away_status"] = "varmer brugsvand"
         elif reheating:
@@ -1245,8 +1370,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         flow = self._room_flow_fn()
         start = now.replace(minute=0, second=0, microsecond=0)
         hours = []
-        for k in range(n):
-            t = start + timedelta(hours=k)
+        for t in _hours_from(start, n):
             mid = t + timedelta(minutes=30)
             to = logic.temp_at(temps, mid)
             if to is None:
@@ -1271,7 +1395,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if res:
             out = {f"besparelse_{k}": v for k, v in res.items()}
             out["besparelse_periode"] = "til hjemkomst" if home_at else "3 døgns fravær (eksempel)"
-            out["besparelse_kendte_priser_pct"] = round(100 * sum(1 for h in range(n) if (start + timedelta(hours=h)) in by_hour) / n)
+            out["besparelse_kendte_priser_pct"] = round(100 * sum(1 for t in _hours_from(start, n) if t in by_hour) / n)
             out["besparelse_tillid"] = round(min(self.demand.confidence(), self.cop_learner.confidence()), 2)
         self._sv_key, self._sv_val = key, out
         return out
@@ -1314,6 +1438,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self._push("Varmepumpe: varmt vand ikke nået",
                                  f"Beholderen nåede kun {_num(self.hass, self.raw_entity('storage'))} °C af {target:g} °C "
                                  f"på {maxtid} min. Varmtvandet er tændt igen til hjemkomst {self._fmt(home)}.")
+        except asyncio.CancelledError:      # genindlæsning: må prøves igen med det samme, ikke først om 20 timer
+            if self.leg_last is None or self.leg_last < now:
+                self.leg_attempt = None
+            raise
         finally:
             self.lock_until = dt_util.now()
             self._charging = False
@@ -1427,99 +1555,6 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await asyncio.sleep(2)
             await mqtt.async_publish(self.hass, f"{base}/get", "")
 
-    def import_legacy(self) -> int:
-        """Første start: overtag værdier fra det gamle hjælper-setup (input_number.vp_… osv.).
-
-        Kaldes efter at entiteterne er gendannet; brugerens nye værdier (gendannet tilstand) vinder ikke,
-        da der på første start ingen er. Returnerer antal overførte værdier.
-        """
-        if not self._fresh:
-            return 0
-        self._fresh = False
-        self.fresh_for_history = True
-
-        def get(eid: str) -> str | None:
-            st = self.hass.states.get(eid)
-            return st.state if st else None
-
-        def parse(v: str) -> datetime | None:
-            d = dt_util.parse_datetime(v)
-            return dt_util.as_utc(d.replace(tzinfo=dt_util.get_default_time_zone()) if d and d.tzinfo is None else d) \
-                if d else None
-
-        got = legacy.collect(get, parse)
-        if self.nibe:
-            legacy.adapt_nibe(got, get, self.p)
-        self.p.update(got["p"])
-        self.sw.update(got["sw"])
-        self.times.update(got["times"])
-        self.sel.update(got["sel"])
-        self.texts.update(got["texts"])
-        for k in got["p"]:
-            self._seed.pop(k, None)          # basis fra det gamle setup i stedet for VRC700
-        for k, v in got["state"].items():
-            setattr(self, k, v)
-        n = sum(len(v) for v in got.values())
-        if n:
-            _LOGGER.warning("Importerede %d værdier fra det gamle vp_-hjælpersetup", n)
-        return n
-
-    async def async_import_history(self, until: datetime) -> int:
-        """Første start efter det gamle setup: fortsæt tællerne fra recorderen.
-
-        Sensorerne har samme entity_id som de gamle hjælpere, så historik og langtidsstatistik
-        fortsætter af sig selv. Her overtages tællernes værdier (integraler, dag/måned/år) og
-        de seneste 24 t til de glidende vinduer, så intet starter forfra. Kræver recorder.
-        """
-        if "recorder" not in self.hass.config.components:
-            return 0
-        from homeassistant.components.recorder import get_instance, history
-
-        span = timedelta(hours=max(h for _k, _n, h, *_ in WINDOWS) + 1)
-        eid = {k: f"sensor.{slugify(n)}" for k, n, *_ in INTEGRATORS + PERIODS}   # som entity.py
-        win_src = {k: (eid[s[4:]] if s.startswith("int:") else self.raw_entity(s[4:]))
-                   for k, _n, _h, s, *_ in WINDOWS}
-        ids = sorted(set(eid.values()) | set(win_src.values()))
-
-        def _read() -> dict:
-            return {e: history.state_changes_during_period(
-                self.hass, until - span, until, entity_id=e, no_attributes=True,
-                include_start_time_state=True).get(e, []) for e in ids}
-
-        try:
-            hist = await get_instance(self.hass).async_add_executor_job(_read)
-        except Exception:  # noqa: BLE001 – recorder utilgængelig: start bare fra nul
-            _LOGGER.exception("Kunne ikke læse historik til migrering")
-            return 0
-
-        def series(eid: str) -> list[tuple[datetime, float]]:
-            out = []
-            for st in hist.get(eid, []):
-                try:
-                    out.append((st.last_updated, float(st.state)))
-                except (TypeError, ValueError):
-                    continue
-            return out
-
-        n, now = 0, dt_util.now()
-        for k, *_ in INTEGRATORS:
-            if s := series(eid[k]):
-                self.integrators[k].total = s[-1][1]
-                n += 1
-        for k, _n, cyc, *_ in PERIODS:
-            s = series(eid[k])
-            if s and metrics.period_key(dt_util.as_local(s[-1][0]), cyc) == metrics.period_key(now, cyc):
-                self.periods[k].continue_from(now, s[-1][1])
-                n += 1
-        for k, w in self.windows.items():
-            s = series(win_src[k])
-            if s:
-                w.load([[t.timestamp(), v] for t, v in s])
-                n += 1
-        if n:
-            _LOGGER.warning("Fortsatte %d tællere/vinduer fra det gamle setups historik", n)
-        return n
-
     def _seed_basis(self) -> None:
         """Første start: basis = det VRC700 står på nu, så styringen tager over uden spring."""
         lims = {k: (lo, hi, st) for k, _n, lo, hi, st, _u, _d in NUMBERS}
@@ -1538,7 +1573,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _gentle(self, state: str, day: float, night: float, water: float,
                 now: datetime) -> tuple[float, float, float]:
-        """Små ændringer: afvigelser fra basis dæmpes i indkøringen, og rummet flyttes højst 0,5 K pr. 30 min.
+        """Små ændringer: afvigelser fra basis dæmpes i indkøringen, og rummet flyttes højst 0,5 K pr. 30 min
+        (1 K, når planen flytter målet: det er planens mindste trin, og halve skridt gav flere skrivninger).
 
         Gælder kun prisstyringens niveauer; ude/pause/fejlsikring slår igennem med det samme.
         Ved normal eller billig pris springes rummet dog straks op til basis, hvis det ligger under
@@ -1567,7 +1603,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._slew[key] = (jump, now)
                 out.append(jump)
                 continue
-            new = logic.limit_step(t, prev, at, now, 0.5, timedelta(minutes=30))
+            new = logic.limit_step(t, prev, at, now, 1.0 if self._shift_on else 0.5, timedelta(minutes=30))
             if new != prev:
                 at = now
             self._slew[key] = (new, at)
@@ -1588,8 +1624,12 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return day, night
         waited = self.room_corr_at is None or now - self.room_corr_at >= logic.CORR_WAIT
         if room is not None and prot == "ok" and waited:
-            new = logic.room_correction(self.room_corr, room, day if self._is_day(now) else night,
-                                        self._tin_set(now))
+            if self._shift_on:      # målet er et håndtag: sammenlign med planens temperatur, ikke med målet
+                act = self._actuator()
+                new, self.plan_bias = logic.correct_by_plan(self.room_corr, self.plan_bias, self._cap() / act.gain)
+            else:
+                new = logic.room_correction(self.room_corr, room, day if self._is_day(now) else night,
+                                            self._tin_set(now))
             if new != self.room_corr:
                 self.room_corr, self.room_corr_at = new, now
         return day + self.room_corr, night + self.room_corr
@@ -1752,7 +1792,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             blk = logic.active_water_block(plan, now)
             if blk and (self.lock_until is None or self.lock_until <= now):
                 self._charging = True
-                self.hass.async_create_task(self._start_charge(
+                self.spawn(self._start_charge(
                     float(blk.target), datetime.fromtimestamp(blk.end, now.tzinfo) + timedelta(hours=1)))
         elif self.sw["vand_billigste_blok"] and state in ("billig", "normal", "forvarm"):
             if block_start and block_start <= now < block_start + timedelta(minutes=15) and (
@@ -1921,7 +1961,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_learning_reset(self) -> None:
         self.cop_learner, self.demand = learning.CopLearner(), learning.DemandLearner()
         self.tank, self.rc, self._plan_xm0 = learning.TankLearner(), None, None
-        self.room_corr, self.room_corr_at = 0.0, None
+        self.room_corr, self.room_corr_at, self.plan_bias = 0.0, None, 0.0
+        self.fit = {}
         self._hour, self._prev_room = learning.HourAccumulator(), None
         await self._save()
         await self.async_refresh()
@@ -1989,10 +2030,10 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._charging = True
         try:
             cur = (self.hass.states.get(self.e("hwcopmode")) or _Dummy).state
-            prev = cur if cur in ("auto", "night", "off") else "auto"
-            await self._publish("HwcOpMode", "day")
+            self.hwc_day_prev = cur if cur in ("auto", "day", "night", "off") else "auto"
             self.last_charged = dt_util.now()
-            await self._save()
+            await self._save()                   # gemmes før skrivningen, så en genstart kan sætte den tilbage
+            await self._publish("HwcOpMode", "day")
             await asyncio.sleep(120)
             for _ in range(88):
                 if (_num(self.hass, self.raw_entity("storage"), 0) or 0) >= (
@@ -2000,9 +2041,16 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     break
                 await asyncio.sleep(60)
             await asyncio.sleep(120)
-            await self._publish("HwcOpMode", prev)
         finally:
+            await self._hwc_day_end()
             self._charging = False
+
+    async def _hwc_day_end(self) -> None:
+        """Sæt varmt vands driftsform tilbage efter 'varmt vand nu' (også når den blev afbrudt)."""
+        prev, self.hwc_day_prev = self.hwc_day_prev, None
+        if prev:
+            await self._publish("HwcOpMode", prev, get=False)
+            await self._save()
 
 
 class _Dummy:
