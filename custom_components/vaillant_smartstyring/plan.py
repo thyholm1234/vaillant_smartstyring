@@ -20,9 +20,10 @@ from datetime import datetime
 from math import exp
 
 try:
-    from . import house
+    from . import house, logic
 except ImportError:      # køres uden for pakken (tests/værktøj)
     import house
+    import logic
 
 VIOLATION_PENALTY = 50.0   # kr pr. K uden for båndet (blød grænse så planen altid findes)
 LOAD_SLOPE = 0.2           # relativt COP-tab pr. enhed last over knækket (a priori; læres pr. anlæg)
@@ -49,11 +50,38 @@ def load_factor(q: float, qmax: float, slope: float = LOAD_SLOPE, knee: float = 
 
 
 @dataclass(frozen=True)
+class Radiator:
+    """Radiatorernes profil: varme = k · (vand − rum)^1,3 (lært, se ``house.fit_radiators``)."""
+    k: float                    # kW pr. K^1,3
+    water: float                # °C varmere vand pr. K højere rummål
+    base: float                 # husets basistemperatur [°C]
+    fmin: float = 25.0          # VRC700's mindste fremløb: et lavere mål giver ikke koldere vand
+    lift: float = 0.0           # K, som pumpens fremløb ligger over vandet i radiatorerne
+
+    def over(self, q: float) -> float:
+        """K, vandet skal være varmere end rummet for at give ``q`` kW."""
+        return (max(q, 0.0) / self.k) ** (1 / house.RAD_EXP)
+
+    def heat(self, need: float, shift: float, x: float = 0.0) -> float:
+        """kW, når rummålet er flyttet ``shift`` K, og huset er ``x`` K over basis."""
+        d0 = self.over(need)
+        d = d0 + self.water * shift
+        if shift < 0:
+            d = max(d, min(d0, self.fmin - self.base))
+        return self.k * max(d - x, 0.0) ** house.RAD_EXP
+
+    def flow(self, q: float, x: float = 0.0) -> float:
+        """Pumpens fremløb [°C], når radiatorerne skal give ``q`` kW."""
+        return self.base + x + self.over(q) + self.lift
+
+
+@dataclass(frozen=True)
 class PlanHour:
     start: datetime
     price: float   # kr/kWh el
     cop: float
     need: float    # kWh varme i timen for at holde x = 0
+    out: float | None = None     # udetemperatur; bruges med radiatorernes profil
 
 
 @dataclass(frozen=True)
@@ -65,6 +93,20 @@ class Actuator:
     cop_per_kw: float = 0.075   # relativt COP-tab pr. ekstra kW (højere fremløb)
     up: float | None = None     # største forskydning op, når den ikke er den samme som ned (fravær)
     room: float = 0.0           # kW mindre varme pr. K varmere hus ved samme mål (radiatorerne); tæller ved fravær
+    rad: Radiator | None = None  # radiatorernes lærte profil; erstatter de rette linjer (gain, cop_per_kw)
+
+    def heat(self, need: float, shift: float, x: float = 0.0) -> float:
+        """kW varme ved en forskydning; ``x`` tæller kun ved fravær, hvor huset er langt fra basis."""
+        if self.rad:
+            return self.rad.heat(need, shift, x if self.room else 0.0)
+        return need + self.gain * shift - self.room * x
+
+    def cop_factor(self, q: float, need: float, out: float | None, x: float = 0.0) -> float:
+        """COP ved ``q`` kW i forhold til COP ved behovet: mere varme kræver varmere vand."""
+        x = x if self.room else 0.0
+        if self.rad and out is not None:
+            return logic.cop_at(out, self.rad.flow(q, x)) / logic.cop_at(out, self.rad.flow(need))
+        return shift_factor(q + self.room * x, need, self.cop_per_kw)
 
     def shifts(self) -> list[float]:
         """0 først og derefter voksende, så den mindste forskydning vinder, når prisen er ens."""
@@ -126,10 +168,10 @@ def _options(h: PlanHour, qmin: float, qmax: float, nq: int, slope: float, knee:
         out: list[Option] = []
         seen: set[float] = set()
         for s in act.shifts():
-            q = min(max(h.need + act.gain * s - act.room * x, 0.0), qmax)
+            q = min(max(act.heat(h.need, s, x), 0.0), qmax)
             if q not in seen:             # klemt til 0 eller qmax: større forskydning gør ingen forskel
                 seen.add(q)
-                out.append((q, q / (cop * shift_factor(q + act.room * x, h.need, act.cop_per_kw)), s))
+                out.append((q, q / (cop * act.cop_factor(q, h.need, h.out, x)), s))
         return out
     qs = {0.0} | {qmin + (qmax - qmin) * i / nq for i in range(nq + 1)}
     if hold > 0:

@@ -48,6 +48,73 @@ def simulate(phi, gam, xa: float, xm: float, us: list[float]) -> list[float]:
     return out
 
 
+# --------------------------------------------------------------------------
+# Radiatorer: hvad vandet, de får, gør ved husets temperatur
+# --------------------------------------------------------------------------
+RAD_EXP = 1.3                             # varmen vokser med (vand − rum)^1,3 (normal for radiatorer, EN 442)
+RAD_SPAN, RAD_STRIDE = 6, 2               # timer pr. måling, og timer mellem dem
+RAD_MIN = 30                              # færre målinger (ca. 3 døgn): profilen bruges ikke
+
+
+def water_push(water: float, room: float) -> float:
+    """Hvor hårdt vandet trækker: (vand − rum)^1,3."""
+    return max(water - room, 0.0) ** RAD_EXP
+
+
+def _two(rows: list[tuple[float, float, float]]) -> tuple[float, float, float, float]:
+    """Mindste kvadrater y = a·u − b·v af (y, u, v): (a, b, typisk fejl, usikkerhed på a)."""
+    uu, vv, uv = (sum(r[i] * r[j] for r in rows) for i, j in ((1, 1), (2, 2), (1, 2)))
+    yu, yv = sum(r[0] * r[1] for r in rows), sum(r[0] * r[2] for r in rows)
+    det = uu * vv - uv * uv
+    if det <= 1e-9 * uu * vv or uu <= 0:
+        return 0.0, 0.0, float("inf"), float("inf")
+    a, b = (yu * vv - yv * uv) / det, (yu * uv - yv * uu) / det
+    s2 = sum((y - a * u + b * v) ** 2 for y, u, v in rows) / max(len(rows) - 2, 1)
+    return a, b, s2 ** 0.5, (s2 * vv / det) ** 0.5
+
+
+def fit_radiators(rows: list[dict], prior: float) -> dict | None:
+    """Radiatorernes styrke og husets varmelager, lært af vandet ind i radiatorerne og rummets ændring.
+
+        rummets ændring pr. time = A · (vand − rum)^1,3 − B · (inde − ude)
+
+    Vandet måles efter beholderen, så pumpens start og stop forstyrrer ikke, som de gør i pumpens egen varme.
+    Over hele perioden er radiatorernes varme lig pumpens: det giver ``k`` [kW/K^1,3], og varmelageret er k / A.
+    ``use`` er sand, når vandet forklarer rummets ændring mindst lige så godt som pumpens varme.
+    ``rows`` skal have ``rad`` (timens middel af ``water_push``, 0 når radiatorpumpen står), ``t``, ``to`` og ``q``.
+    """
+    ok = {r["i"]: r for r in rows if None not in (r.get("rad"), r.get("t"), r.get("to"), r.get("q"))}
+    water, pump, lift = [], [], []
+    for i0 in sorted(ok):
+        seq = [ok.get(i0 + k) for k in range(RAD_SPAN + 1)]
+        if i0 % RAD_STRIDE or any(s is None or s.get("air") for s in seq):
+            continue
+        run = seq[:-1]
+        push, q, t = (sum(r[k] for r in run) / RAD_SPAN for k in ("rad", "q", "t"))
+        dt = (seq[-1]["t"] - seq[0]["t"]) / RAD_SPAN
+        loss = sum(r["t"] - r["to"] for r in run) / RAD_SPAN
+        water.append((dt, push, loss))
+        pump.append((dt, q, loss))
+        hot = [(r["q"], r["ft"]) for r in run if r.get("ft") is not None and r["q"] > 0]
+        if hot and all(r["rad"] > 0 for r in run):
+            w = sum(h[0] for h in hot)
+            lift.append((w, sum(h[0] * h[1] for h in hot) / w - t - push ** (1 / RAD_EXP)))
+    n, total = len(water), sum(r["rad"] for r in ok.values())
+    if n < RAD_MIN or total <= 0:
+        return None
+    k = sum(r["q"] for r in ok.values()) / total
+    a, b, err, sd = _two(water)
+    err_pump = _two(pump)[2]
+    if a <= 0 or b <= 0 or k <= 0:
+        return {"use": False, "n": n, "k": round(k, 4)}
+    cap = k / a
+    var = (cap * sd / a) ** 2 * RAD_SPAN / RAD_STRIDE          # målingerne overlapper
+    cap = min(max(_blend(1.0, cap, var, prior, 0.5 * prior), 0.5 * prior), 3 * prior)
+    up = sum(w * v for w, v in lift) / sum(w for w, _v in lift) if lift else 0.0
+    return {"use": err <= err_pump, "n": n, "k": round(k, 4), "cap": round(cap, 2), "loss": round(k / a * b, 3),
+            "lift": round(min(max(up, 0.0), 10.0), 1), "err": round(err, 4), "err_pump": round(err_pump, 4)}
+
+
 def _runs(rows: list[dict], length: int, stride: int) -> list[list[dict]]:
     """Sammenhængende timer (længde+1) med både varmetal og rumtemperatur."""
     ok = {r["i"]: r for r in rows if r.get("q") is not None and r.get("x") is not None and r.get("need") is not None}

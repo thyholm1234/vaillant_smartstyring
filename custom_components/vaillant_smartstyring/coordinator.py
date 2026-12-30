@@ -498,12 +498,19 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if outside is not None:
             need = self.demand.predict(self._tin_set(now), outside, wind, sun)
             cope = self.cop_learner.cop(outside, self._room_flow_fn()(outside), logic.cop_at)
+        # vandet ind i radiatorerne (efter beholderen); uden cirkulation får de ingenting
+        water, pump = x.get("systemflow"), self.hass.states.get(self.rad_switch) if self.rad_switch else None
+        rad = None
+        if room is not None and water is not None:
+            still = (pump is not None and pump.state == "off") or (pump is None and hwc_heat)
+            rad = 0.0 if still else house.water_push(water, room)
         prev_key = self._hour.hour
         done = self._hour.add(str(int(ts // 3600)), dt_s, {
             "q": b["varmeeffekt_rum"] if b["maalt"] else None, "to": outside, "need": need, "cope": cope, "w": wind, "s": sun, "hwc": float(hwc_heat),
             "sp": None if self.nibe else x.get("z1day" if self._is_day(now) else "z1night"),
             # er der valgt en rumføler, er den det eneste mål for husets temperatur: mangler den, læres der ikke
-            "tin": room if room is not None or self.room_sensor else self._tin_set(now), "tset": self._tin_set(now), "room": room, "air": float(self._air.active), **(extra or {})})
+            "tin": room if room is not None or self.room_sensor else self._tin_set(now), "tset": self._tin_set(now), "room": room, "air": float(self._air.active),
+            "rad": rad, "ft": tf if b["kompressor"] and not hwc_heat else None, **(extra or {})})
         if not done or prev_key is None:
             return
         idx = int(prev_key)
@@ -532,6 +539,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                              "to": round(d["to"], 1) if d.get("to") is not None else None,
                              "x": round(d["room"] - d["tset"], 2) if d.get("room") is not None else None,
                              **({"air": 1} if d.get("air") else {}),        # udluftning i timen
+                             **{k: round(d[k], v) for k, v in (("rad", 2), ("ft", 1)) if d.get(k) is not None},   # radiatorer
                              # til den natlige læring på hele døgn: al rumvarme (0 under varmt vand), inde, vind og sol
                              **{k: round(d[v], 3) if d.get(v) is not None else None
                                 for k, v in (("qr", "q"), ("t", "tin"), ("w", "w"), ("s", "s"))}})
@@ -571,8 +579,11 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             def _fit() -> tuple[dict, dict | None]:
                 cap, n = house.fit_capacity(whole, a, prior)
+                rad = house.fit_radiators(whole, prior)
+                if rad and rad["use"]:           # vandet og rummet viser varmelageret mere direkte end pumpens varme
+                    cap = rad["cap"]
                 gain, m = house.fit_gain(rows)
-                return ({"cap": round(cap, 2), "cap_n": n, "gain": round(gain, 3), "gain_n": m, "prior": prior},
+                return ({"cap": round(cap, 2), "cap_n": n, "gain": round(gain, 3), "gain_n": m, "prior": prior, "rad": rad},
                         house.fit(whole, a, cap))
 
             self.fit, rc = await self.hass.async_add_executor_job(_fit)
@@ -604,7 +615,25 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Planens håndtag: VRC700's rummål. Kræver ebusd og rumføler; uden føler kan resultatet ikke følges."""
         if self.nibe or not self.room_sensor or self.p["plan_max_forskydning"] <= 0:
             return None
-        return mpc.Actuator(self.fit.get("gain", house.GAIN_PRIOR), self.p["plan_max_forskydning"])
+        gain = self.fit.get("gain", house.GAIN_PRIOR)
+        return mpc.Actuator(gain, self.p["plan_max_forskydning"], rad=self._radiator(gain))
+
+    def _radiator(self, gain: float) -> mpc.Radiator | None:
+        """Radiatorernes lærte profil, når den har vist sig bedre end pumpens varme (``house.fit_radiators``)."""
+        r = self.fit.get("rad")
+        if not r or not r.get("use"):
+            return None
+        q = [h["qr"] for h in self.history[-168:] if h.get("qr") is not None]
+        over = (max(sum(q) / len(q) if q else 0.0, 1.0) / r["k"]) ** (1 / house.RAD_EXP)
+        # den målte varme pr. K rummål, omregnet til varmere vand ved ugens middelvarme
+        water = gain / (r["k"] * house.RAD_EXP * over ** (house.RAD_EXP - 1))
+        return mpc.Radiator(r["k"], round(water, 2), self.p["rum_dag_basis"],
+                            _num(self.hass, self.raw_entity("hc1min"), 25) or 25, r["lift"])
+
+    def _rad_output(self) -> float | None:
+        """kW fra radiatorerne, når vandet er 15 K varmere end huset."""
+        r = self.fit.get("rad")
+        return round(r["k"] * 15 ** house.RAD_EXP, 2) if r and r.get("k") else None
 
     def _plan_params(self) -> dict:
         p = self.p
@@ -668,6 +697,8 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         wind_now, cloud_now = self._wx_now(now)
         # under fravær regnes alt mod dagbasis (én fast reference, så dag/nat-skift ikke ligner et temperaturspring)
         tin = (lambda _t: p["rum_dag_basis"]) if away is not None else self._tin_set
+        lever = self._actuator() if room is not None else None
+        rad = lever.rad if lever else None
         hours: list[mpc.PlanHour] = []
         for k, t in enumerate(_hours_from(start, 48)):
             pr = by_hour.get(t)
@@ -684,9 +715,9 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cloud = near[3] if near else cloud_now
             sun = learning.solar_index(learning.solar_elevation(
                 self.hass.config.latitude, self.hass.config.longitude, mid), cloud)
-            tf = logic.flow_temp_for(to, fmin, fmax, p["balancetemperatur"])
-            hours.append(mpc.PlanHour(t, sum(pr) / len(pr), self.cop_learner.cop(to, tf, logic.cop_at),
-                                      self.demand.predict(tin(mid), to, wind, sun)))
+            need = self.demand.predict(tin(mid), to, wind, sun)
+            tf = rad.flow(need) if rad else logic.flow_temp_for(to, fmin, fmax, p["balancetemperatur"])
+            hours.append(mpc.PlanHour(t, sum(pr) / len(pr), self.cop_learner.cop(to, tf, logic.cop_at), need, to))
         if len(hours) < 6:
             return []
         pp = self._plan_params()
@@ -811,6 +842,7 @@ class VaillantCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "sol_koef": round(th[2], 2),
             "kapacitet": round(self._cap(), 1),
             "varme_pr_k": self.fit.get("gain", house.GAIN_PRIOR) if not self.nibe else None,
+            "radiatorer": self._rad_output(),
             "behov_nu_kw": round(need_now, 2) if need_now is not None else None,
             "behov_24t_kwh": need24,
             "effektiv_ude": round(eff, 1) if eff is not None else None,

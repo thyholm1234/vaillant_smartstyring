@@ -30,12 +30,12 @@ def day_backtest(rows: list[dict], *, cap: float, a: float, qmax: float, lo: flo
         return None
     c = [r["price"] / max(r["cop"], 1.0) for r in rows]
 
-    def lf(q: float, need_h: float) -> float:                  # samme COP-fald ved høj ydelse som planen bruger
-        return P.shift_factor(q, need_h, act.cop_per_kw) if act else P.load_factor(q, qmax, load_slope)
+    def lf(q: float, need_h: float, out: float | None) -> float:                  # samme COP-fald ved høj ydelse som planen bruger
+        return act.cop_factor(q, need_h, out) if act else P.load_factor(q, qmax, load_slope)
 
-    base_cpk = sum(r["need"] * ci / lf(r["need"], r["need"]) for r, ci in zip(rows, c)) / need
-    act_cpk = sum(r["q"] * ci / lf(r["q"], r["need"]) for r, ci in zip(rows, c)) / q_act
-    hours = [P.PlanHour(r.get("start"), r["price"], r["cop"], r["need"]) for r in rows]
+    base_cpk = sum(r["need"] * ci / lf(r["need"], r["need"], r.get("to")) for r, ci in zip(rows, c)) / need
+    act_cpk = sum(r["q"] * ci / lf(r["q"], r["need"], r.get("to")) for r, ci in zip(rows, c)) / q_act
+    hours = [P.PlanHour(r.get("start"), r["price"], r["cop"], r["need"], r.get("to")) for r in rows]
     drops = [r.get("drop") or 0.0 for r in rows]
     if rc:
         steps = P.plan_rc(hours, 0.0, 0.0, lo=lo, hi=hi, a=a, ca=rc["ca"], cm=rc["cm"], h=rc["h"], qmax=qmax,
@@ -44,7 +44,7 @@ def day_backtest(rows: list[dict], *, cap: float, a: float, qmax: float, lo: flo
         steps = P.plan(hours, 0.0, lo=lo, hi=hi, cap=cap, a=a, qmax=qmax, comfort=comfort, kwh_pen=kwh_pen,
                        load_slope=load_slope, act=act, drops=drops)
     q_ideal = sum(s.q for s in steps)
-    ideal_cpk = (sum(s.q * ci / lf(s.q, s.need) for s, ci in zip(steps, c)) / q_ideal) if q_ideal > 0.5 else base_cpk
+    ideal_cpk = (sum(s.q * ci / lf(s.q, s.need, r.get("to")) for s, ci, r in zip(steps, c, rows)) / q_ideal) if q_ideal > 0.5 else base_cpk
     ideal_cpk = min(ideal_cpk, base_cpk)    # planen kan aldrig være dårligere end ingen flytning
     return {"need_kwh": round(need, 2), "base_kr": round(base_cpk * need, 3),
             "actual_kr": round(act_cpk * need, 3), "ideal_kr": round(ideal_cpk * need, 3)}

@@ -613,6 +613,41 @@ async def test_room_target_waits_for_the_sensor_after_a_restart(hass, mqtt_mock)
     assert coord._startup_hold("normal", None) is None
 
 
+async def test_radiator_profile_is_measured_and_used_in_the_plan(hass, mqtt_mock):
+    coord = await _start(hass, _entry_with_room_sensor(hass))
+    b = {"kompressor": True, "varmeeffekt": 4.0, "varmeeffekt_rum": 4.0, "maalt": True}
+    start = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
+
+    def hour(x):
+        coord.history, coord._hour, coord._learn_ts = [], type(coord._hour)(), None
+        for k in range(14):
+            coord._learn(x, b, start + timedelta(minutes=5 * k), 5.0, 20.0, {"price": 1.0})
+        return coord.history[-1]
+    row = hour({"systemflow": 35.0, "flowtemp": 39.0})
+    assert row["rad"] == pytest.approx(15 ** 1.3, abs=0.01) and row["ft"] == 39.0
+    assert "rad" not in hour({"flowtemp": 39.0})                             # ingen måling af vandet
+    coord.rad_switch = "switch.radiatorpumpe"
+    hass.states.async_set(coord.rad_switch, "off")
+    assert hour({"systemflow": 55.0})["rad"] == 0.0                          # stoppet pumpe: ingen varme til huset
+    coord.rad_switch = ""
+
+    assert coord._actuator().rad is None and coord._rad_output() is None
+    coord.fit = {"gain": 0.55, "rad": {"use": False, "k": 0.13, "n": 40, "lift": 4.0}}
+    assert coord._actuator().rad is None
+    coord.fit["rad"]["use"] = True
+    coord.history = [{"i": i, "qr": 4.0} for i in range(24)]
+    rad = coord._actuator().rad
+    assert rad.heat(4.0, 0.5) == pytest.approx(4.0 + 0.55 * 0.5, abs=0.03)    # samme virkning som målt ved middelvarmen
+    coord._hour_done = False                                                 # ingen ny tilpasning under opdateringen
+    coord._plan_key = None
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert coord.last_update_success and coord.fit["rad"]["use"]
+    assert coord.plan_steps and all(s.shift is not None for s in coord.plan_steps)
+    assert hass.states.get("sensor.vp_laering_radiatorydelse_ved_15_k") is not None
+    assert float(hass.states.get("sensor.vp_laering_radiatorydelse_ved_15_k").state) == pytest.approx(0.13 * 15 ** 1.3, abs=0.01)
+
+
 async def test_airing_is_held_in_the_plan_and_marked_in_the_history(hass, mqtt_mock):
     coord = await _start(hass, _entry_with_room_sensor(hass))
     coord.p.update(min_rumtemp=19, max_rumtemp=22)

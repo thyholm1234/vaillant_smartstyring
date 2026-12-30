@@ -142,6 +142,45 @@ class ActuatorTests(unittest.TestCase):
         self.assertLess(real["ideal_kr"], real["base_kr"])
 
 
+class RadiatorTests(unittest.TestCase):
+    RAD = P.Radiator(0.13, 1.5, 20.0, 25.0, 4.0)
+
+    def test_heat_and_flow_follow_the_radiators(self):
+        self.assertAlmostEqual(self.RAD.heat(4.0, 0.0), 4.0)
+        up = [self.RAD.heat(n, 2.0) - n for n in (2.0, 4.0, 8.0)]
+        self.assertTrue(up[0] < up[1] < up[2])                    # samme mål giver mere, når vandet er varmt
+        per_kw = [self.RAD.flow(q + 1) - self.RAD.flow(q) for q in (2.0, 4.0, 8.0)]
+        self.assertTrue(per_kw[0] > per_kw[1] > per_kw[2])        # og en ekstra kW koster færre grader
+        self.assertLess(self.RAD.heat(4.0, 0.0, 1.0), 4.0)        # varmere hus: mindre varme af samme vand
+
+    def test_a_lower_target_cannot_go_below_the_minimum_flow(self):
+        floor = 0.13 * 5 ** 1.3
+        self.assertAlmostEqual(self.RAD.heat(2.0, -4.0), floor)
+        self.assertAlmostEqual(self.RAD.heat(0.5, -4.0), 0.5)     # er behovet mindre, ændrer målet intet
+
+    def test_more_heat_costs_cop_and_the_plan_uses_it(self):
+        act = P.Actuator(0.55, 2.0, rad=self.RAD)
+        self.assertAlmostEqual(act.cop_factor(4.0, 4.0, 5.0), 1.0)
+        self.assertLess(act.cop_factor(6.0, 4.0, 5.0), 1.0)
+        self.assertGreater(act.cop_factor(3.0, 4.0, 5.0), 1.0)
+        self.assertAlmostEqual(act.cop_factor(6.0, 4.0, None), P.shift_factor(6.0, 4.0, 0.075))   # uden udetemperatur
+        hs = [P.PlanHour(NOW + timedelta(hours=i), 0.5 if i < 6 else 2.0, 4.0, 4.0, 5.0) for i in range(24)]
+        kw = dict(lo=-1.0, hi=1.0, cap=7.0, a=0.25, qmax=9.0, act=act)
+        s = P.plan(hs, 0.0, **kw)
+        self.assertGreater(s[0].shift, 0)
+        for x in s:
+            self.assertAlmostEqual(x.q, self.RAD.heat(4.0, x.shift), delta=0.01)
+        rc = P.plan_rc(hs, 0.0, 0.0, lo=-1.0, hi=1.0, a=0.25, ca=1.5, cm=6.0, h=1.0, qmax=9.0, act=act)
+        self.assertGreater(rc[0].shift, 0)
+
+    def test_backtest_uses_the_profile(self):
+        rows = [{"q": 4.0, "need": 4.0, "cop": 4.0, "price": 0.5 if i < 8 else 2.0, "to": 5.0,
+                 "start": NOW + timedelta(hours=i)} for i in range(24)]
+        r = B.day_backtest(rows, lo=-1.0, hi=1.0, cap=7.0, a=0.25, qmax=9.0, act=P.Actuator(0.55, 2.0, rad=self.RAD))
+        self.assertLess(r["ideal_kr"], r["base_kr"])
+        self.assertAlmostEqual(r["actual_kr"], r["base_kr"])
+
+
 class AwayPlanTests(unittest.TestCase):
     """Fravær: rummet må falde til fraværstemperaturen og skal være oppe igen ved hjemkomst."""
     L = None

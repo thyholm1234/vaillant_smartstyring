@@ -118,6 +118,38 @@ class FitTests(unittest.TestCase):
         self.assertTrue(H.windows(rows))
         self.assertLess(len(H.windows(rows)), len(H.windows([{k: v for k, v in r.items() if k != "air"} for r in rows])))
 
+    def radiator_house(self, k=0.13, cap=7.0, loss=0.25, n=10 * 24, noise=0.02):
+        """Hus med radiatorer: pumpen kører i ryk ind i en beholder, vandet derfra varmer huset."""
+        rnd, t, tank, rows = random.Random(7), 20.0, 34.0, []
+        for i in range(n):
+            to, q = 5 + 3 * ((i // 24) % 3 - 1), (9.0 if (i // 3) % 2 else 0.0) + rnd.choice((-1, 0, 1)) * 0.5
+            q, pushes, t0 = max(q, 0.0), 0.0, 0.0
+            for _ in range(20):
+                push = H.water_push(tank, t)
+                pushes, t0 = pushes + push / 20, t0 + t / 20
+                tank += (q - k * push) / 0.4 / 20
+                t += (k * push - loss * (t - to)) / cap / 20
+            rows.append({"i": i, "t": t0 + rnd.gauss(0, noise), "to": to, "q": q, "rad": pushes,
+                         **({"ft": tank + 4} if q > 0 else {})})
+        return rows
+
+    def test_radiators_are_learned_from_the_water_and_the_room(self):
+        rows = self.radiator_house()
+        f = H.fit_radiators(rows, 4.5)
+        self.assertTrue(f["use"])
+        self.assertLess(f["err"], f["err_pump"])
+        self.assertAlmostEqual(f["k"], 0.13, delta=0.01)
+        self.assertAlmostEqual(f["cap"], 7.0, delta=1.0)
+        self.assertAlmostEqual(f["loss"], 0.25, delta=0.04)
+
+    def test_radiators_need_enough_hours_and_skip_airing(self):
+        rows = self.radiator_house()
+        self.assertIsNone(H.fit_radiators(rows[:48], 4.5))
+        self.assertIsNone(H.fit_radiators([{k: v for k, v in r.items() if k != "rad"} for r in rows], 4.5))
+        aired = [{**r, "t": r["t"] - (0.7 if r["i"] % 24 == 19 else 0), **({"air": 1} if r["i"] % 24 == 19 else {})} for r in rows]
+        self.assertAlmostEqual(H.fit_radiators(aired, 4.5)["cap"], 7.0, delta=1.2)
+        self.assertLess(H.fit_radiators(aired, 4.5)["n"], H.fit_radiators(rows, 4.5)["n"])
+
     def test_capacity_falls_back_to_the_setting(self):
         self.assertEqual(H.fit_capacity(shift_rows(8.0, 0.55, n=30), 0.3, 6.0)[0], 6.0)
         flat = [{**r, "x": 0.0} for r in shift_rows(8.0, 0.55)]          # rumføler der står stille
